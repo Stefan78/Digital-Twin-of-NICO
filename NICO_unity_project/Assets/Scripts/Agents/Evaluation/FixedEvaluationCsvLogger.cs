@@ -32,6 +32,19 @@ public sealed class FixedEvaluationCsvLogger
     private readonly List<double> episodeSteps = new List<double>();
     private readonly List<double> cumulativeReward = new List<double>();
 
+    private readonly List<double> pathLengthRatioValid = new List<double>();
+    private readonly List<double> pathLengthRatio = new List<double>();
+    private readonly List<double> actualPathLengthMeters = new List<double>();
+    private readonly List<double> straightLineDistanceMeters = new List<double>();
+    private readonly List<double> peakToMeanSpeedRatioValid = new List<double>();
+    private readonly List<double> peakToMeanSpeedRatio = new List<double>();
+    private readonly List<double> peakSpeedMetersPerSecond = new List<double>();
+    private readonly List<double> meanSpeedMetersPerSecond = new List<double>();
+    private readonly List<double> speedProfileShapeValid = new List<double>();
+    private readonly List<double> minimumJerkSpeedProfileRmse = new List<double>();
+    private readonly List<double> minimumJerkSpeedProfileCorrelationValid = new List<double>();
+    private readonly List<double> minimumJerkSpeedProfileCorrelation = new List<double>();
+
     private bool completed;
 
     public string EpisodesCsvPath => episodesCsvPath;
@@ -65,7 +78,11 @@ public sealed class FixedEvaluationCsvLogger
                 "ReachedReachDistance,JerkValid,CartesianDimensionlessSquaredJerk,SPARCValid,SPARC," +
                 "ReachDurationSeconds,ReachAmplitudeMeters,RawTrajectorySamples,AnalysisSamples,PhysicsSamplingFrequencyHz," +
                 "FixedDeltaTime,TimeScale,PositionToleranceM,VelocityToleranceMPerS,RequiredHoldDecisions," +
-                "ReachDistanceM,PostReachDecisions,MaxReachDecisions" + Environment.NewLine,
+                "ReachDistanceM,PostReachDecisions,MaxReachDecisions," +
+                "PathLengthRatioValid,PathLengthRatio,ActualPathLengthMeters,StraightLineDistanceMeters," +
+                "PeakToMeanSpeedRatioValid,PeakToMeanSpeedRatio,PeakSpeedMetersPerSecond,MeanSpeedMetersPerSecond," +
+                "SpeedProfileShapeValid,MinimumJerkSpeedProfileRMSE,MinimumJerkSpeedProfileCorrelationValid," +
+                "MinimumJerkSpeedProfileCorrelation,NormalizedSpeedProfile101" + Environment.NewLine,
                 Encoding.UTF8);
 
             Debug.Log("[NicoEvaluation] Per-episode CSV: " + episodesCsvPath);
@@ -119,6 +136,31 @@ public sealed class FixedEvaluationCsvLogger
         episodeSteps.Add(decisionSteps);
         cumulativeReward.Add(episodeCumulativeReward);
 
+        pathLengthRatioValid.Add(smoothness.PathLengthRatioValid ? 1.0 : 0.0);
+        if (smoothness.PathLengthRatioValid)
+        {
+            pathLengthRatio.Add(smoothness.PathLengthRatio);
+            actualPathLengthMeters.Add(smoothness.ActualPathLengthMeters);
+            straightLineDistanceMeters.Add(smoothness.StraightLineDistanceMeters);
+        }
+
+        peakToMeanSpeedRatioValid.Add(smoothness.PeakToMeanSpeedRatioValid ? 1.0 : 0.0);
+        if (smoothness.PeakToMeanSpeedRatioValid)
+        {
+            peakToMeanSpeedRatio.Add(smoothness.PeakToMeanSpeedRatio);
+            peakSpeedMetersPerSecond.Add(smoothness.PeakSpeedMetersPerSecond);
+            meanSpeedMetersPerSecond.Add(smoothness.MeanSpeedMetersPerSecond);
+        }
+
+        speedProfileShapeValid.Add(smoothness.SpeedProfileShapeValid ? 1.0 : 0.0);
+        if (smoothness.SpeedProfileShapeValid)
+            minimumJerkSpeedProfileRmse.Add(smoothness.MinimumJerkSpeedProfileRmse);
+
+        minimumJerkSpeedProfileCorrelationValid.Add(
+            smoothness.MinimumJerkSpeedProfileCorrelationValid ? 1.0 : 0.0);
+        if (smoothness.MinimumJerkSpeedProfileCorrelationValid)
+            minimumJerkSpeedProfileCorrelation.Add(smoothness.MinimumJerkSpeedProfileCorrelation);
+
         if (string.IsNullOrEmpty(episodesCsvPath))
             return;
 
@@ -144,8 +186,8 @@ public sealed class FixedEvaluationCsvLogger
             smoothness.DimensionlessJerkValid ? F(smoothness.CartesianDimensionlessSquaredJerk) : string.Empty,
             B(smoothness.SparcValid),
             smoothness.SparcValid ? F(smoothness.Sparc) : string.Empty,
-            (smoothness.DimensionlessJerkValid || smoothness.SparcValid) ? F(smoothness.DurationSeconds) : string.Empty,
-            (smoothness.DimensionlessJerkValid || smoothness.SparcValid) ? F(smoothness.AmplitudeMeters) : string.Empty,
+            (smoothness.DimensionlessJerkValid || smoothness.SparcValid || smoothness.PathLengthRatioValid || smoothness.PeakToMeanSpeedRatioValid || smoothness.SpeedProfileShapeValid) ? F(smoothness.DurationSeconds) : string.Empty,
+            (smoothness.DimensionlessJerkValid || smoothness.SparcValid || smoothness.PathLengthRatioValid || smoothness.PeakToMeanSpeedRatioValid || smoothness.SpeedProfileShapeValid) ? F(smoothness.AmplitudeMeters) : string.Empty,
             I(smoothness.RawSampleCount),
             I(smoothness.AnalysisSampleCount),
             F(smoothness.SamplingFrequencyHz),
@@ -156,7 +198,20 @@ public sealed class FixedEvaluationCsvLogger
             I(requiredHoldDecisions),
             F(reachDistance),
             I(postReachDecisions),
-            I(maxReachDecisions)
+            I(maxReachDecisions),
+            B(smoothness.PathLengthRatioValid),
+            smoothness.PathLengthRatioValid ? F(smoothness.PathLengthRatio) : string.Empty,
+            smoothness.PathLengthRatioValid ? F(smoothness.ActualPathLengthMeters) : string.Empty,
+            smoothness.PathLengthRatioValid ? F(smoothness.StraightLineDistanceMeters) : string.Empty,
+            B(smoothness.PeakToMeanSpeedRatioValid),
+            smoothness.PeakToMeanSpeedRatioValid ? F(smoothness.PeakToMeanSpeedRatio) : string.Empty,
+            smoothness.PeakToMeanSpeedRatioValid ? F(smoothness.PeakSpeedMetersPerSecond) : string.Empty,
+            smoothness.PeakToMeanSpeedRatioValid ? F(smoothness.MeanSpeedMetersPerSecond) : string.Empty,
+            B(smoothness.SpeedProfileShapeValid),
+            smoothness.SpeedProfileShapeValid ? F(smoothness.MinimumJerkSpeedProfileRmse) : string.Empty,
+            B(smoothness.MinimumJerkSpeedProfileCorrelationValid),
+            smoothness.MinimumJerkSpeedProfileCorrelationValid ? F(smoothness.MinimumJerkSpeedProfileCorrelation) : string.Empty,
+            smoothness.SpeedProfileShapeValid ? Csv(SerializeSpeedProfile(smoothness.NormalizedSpeedProfile)) : string.Empty
         };
 
         try
@@ -201,6 +256,19 @@ public sealed class FixedEvaluationCsvLogger
             AppendSummary(builder, "InitialTargetDistance_M", initialDistance);
             AppendSummary(builder, "EpisodeDecisionSteps", episodeSteps);
             AppendSummary(builder, "EpisodeCumulativeReward_DiagnosticOnly", cumulativeReward);
+
+            AppendSummary(builder, "PathLengthRatio_ValidRate", pathLengthRatioValid);
+            AppendSummary(builder, "PathLengthRatio", pathLengthRatio);
+            AppendSummary(builder, "ActualPathLength_M", actualPathLengthMeters);
+            AppendSummary(builder, "StraightLineDistance_M", straightLineDistanceMeters);
+            AppendSummary(builder, "PeakToMeanSpeedRatio_ValidRate", peakToMeanSpeedRatioValid);
+            AppendSummary(builder, "PeakToMeanSpeedRatio", peakToMeanSpeedRatio);
+            AppendSummary(builder, "PeakSpeed_MPerS", peakSpeedMetersPerSecond);
+            AppendSummary(builder, "MeanSpeed_MPerS", meanSpeedMetersPerSecond);
+            AppendSummary(builder, "MinimumJerkSpeedProfile_ValidRate", speedProfileShapeValid);
+            AppendSummary(builder, "MinimumJerkSpeedProfile_RMSE", minimumJerkSpeedProfileRmse);
+            AppendSummary(builder, "MinimumJerkSpeedProfile_CorrelationValidRate", minimumJerkSpeedProfileCorrelationValid);
+            AppendSummary(builder, "MinimumJerkSpeedProfile_Correlation", minimumJerkSpeedProfileCorrelation);
 
             File.WriteAllText(summaryCsvPath, builder.ToString(), Encoding.UTF8);
             Debug.Log("[NicoEvaluation] Evaluation summary written: " + summaryCsvPath);
@@ -255,6 +323,17 @@ public sealed class FixedEvaluationCsvLogger
         int upper = (int)Math.Ceiling(position);
         double interpolation = position - lower;
         return sortedValues[lower] + (sortedValues[upper] - sortedValues[lower]) * interpolation;
+    }
+
+    private static string SerializeSpeedProfile(float[] profile)
+    {
+        if (profile == null || profile.Length == 0)
+            return string.Empty;
+
+        string[] values = new string[profile.Length];
+        for (int i = 0; i < profile.Length; i++)
+            values[i] = F(profile[i]);
+        return string.Join(";", values);
     }
 
     private static string SanitizeFileName(string value)

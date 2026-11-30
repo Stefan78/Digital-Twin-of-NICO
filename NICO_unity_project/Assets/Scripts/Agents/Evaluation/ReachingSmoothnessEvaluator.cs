@@ -11,6 +11,7 @@ public sealed class ReachingSmoothnessEvaluator
 {
     private const int SmoothnessPolynomialOrder = 5;
     private const int SparcZeroPaddingLevel = 4;
+    private const int NormalizedSpeedProfileSampleCount = 101;
 
     private readonly int derivativeWindowSamples;
     private readonly float movementOnsetSpeedFraction;
@@ -151,10 +152,6 @@ public sealed class ReachingSmoothnessEvaluator
 
     private ReachingSmoothnessMetrics CalculateMetricsInternal()
     {
-        bool jerkValid = false;
-        bool sparcValid = false;
-        float dimensionlessSquaredJerk = 0f;
-        float sparc = 0f;
         int analysisSampleCount = 0;
         float durationSeconds = 0f;
         float amplitudeMeters = 0f;
@@ -168,6 +165,7 @@ public sealed class ReachingSmoothnessEvaluator
         }
 
         int rawSampleCount = trajectorySamples.Count;
+        float sampleRateHz = sampleInterval > 0f ? 1f / sampleInterval : 0f;
         if (rawSampleCount < 7)
         {
             Debug.LogWarning(
@@ -175,8 +173,7 @@ public sealed class ReachingSmoothnessEvaluator
                 $"rawSamples={rawSampleCount}, requiredMinimum=7.");
             return new ReachingSmoothnessMetrics(
                 true, false, 0f, 0f, rawSampleCount,
-                sampleInterval > 0f ? 1f / sampleInterval : 0f,
-                0, 0f, 0f);
+                sampleRateHz, 0, 0f, 0f);
         }
 
         int windowSize = Mathf.Max(7, derivativeWindowSamples);
@@ -195,8 +192,7 @@ public sealed class ReachingSmoothnessEvaluator
                 $"rawSamples={rawSampleCount}, effectiveWindow={windowSize}.");
             return new ReachingSmoothnessMetrics(
                 true, false, 0f, 0f, rawSampleCount,
-                sampleInterval > 0f ? 1f / sampleInterval : 0f,
-                0, 0f, 0f);
+                sampleRateHz, 0, 0f, 0f);
         }
 
         float dt = Mathf.Max(sampleInterval, 0.000001f);
@@ -230,15 +226,22 @@ public sealed class ReachingSmoothnessEvaluator
             speeds[i] = velocities[i].magnitude;
         }
 
-        float peakSpeed = 0f;
+        float peakSpeedAllSamples = 0f;
+        int peakSpeedIndex = 0;
         for (int i = 0; i < speeds.Length; i++)
-            peakSpeed = Mathf.Max(peakSpeed, speeds[i]);
+        {
+            if (speeds[i] > peakSpeedAllSamples)
+            {
+                peakSpeedAllSamples = speeds[i];
+                peakSpeedIndex = i;
+            }
+        }
 
-        if (peakSpeed <= 0.000001f)
+        if (peakSpeedAllSamples <= 0.000001f)
         {
             Debug.LogWarning(
                 $"[SmoothnessDiagnostic] REJECTED: PeakSpeedTooLow. " +
-                $"rawSamples={rawSampleCount}, peakSpeed={peakSpeed:E6} m/s, dt={dt:F6}s.");
+                $"rawSamples={rawSampleCount}, peakSpeed={peakSpeedAllSamples:E6} m/s, dt={dt:F6}s.");
             return new ReachingSmoothnessMetrics(
                 true, false, 0f, 0f, rawSampleCount,
                 1f / dt, 0, 0f, 0f);
@@ -246,7 +249,7 @@ public sealed class ReachingSmoothnessEvaluator
 
         // Detect movement onset at a fraction of peak speed, requiring consecutive
         // samples. Retain one filter half-window before onset to keep the initial ramp.
-        float onsetThreshold = peakSpeed * Mathf.Clamp(movementOnsetSpeedFraction, 0.001f, 0.5f);
+        float onsetThreshold = peakSpeedAllSamples * Mathf.Clamp(movementOnsetSpeedFraction, 0.001f, 0.5f);
         int confirmationSamples = Mathf.Max(1, movementOnsetConfirmationSamples);
         int detectedOnset = -1;
 
@@ -271,25 +274,17 @@ public sealed class ReachingSmoothnessEvaluator
 
         if (detectedOnset < 0)
         {
-            // Diagnostic: determine how long the longest run above the onset
-            // threshold was. This reveals whether the consecutive-sample
-            // requirement is rejecting otherwise valid reaching trajectories.
             int longestRun = 0;
             int currentRun = 0;
             int longestRunStart = -1;
             int currentRunStart = -1;
-            int peakSpeedIndex = 0;
 
             for (int i = 0; i < speeds.Length; i++)
             {
-                if (speeds[i] > speeds[peakSpeedIndex])
-                    peakSpeedIndex = i;
-
                 if (speeds[i] >= onsetThreshold)
                 {
                     if (currentRun == 0)
                         currentRunStart = i;
-
                     currentRun++;
                     if (currentRun > longestRun)
                     {
@@ -306,13 +301,11 @@ public sealed class ReachingSmoothnessEvaluator
 
             Debug.LogWarning(
                 $"[SmoothnessDiagnostic] REJECTED: MovementOnsetNotDetected. " +
-                $"rawSamples={rawSampleCount}, peakSpeed={peakSpeed:F5} m/s " +
+                $"rawSamples={rawSampleCount}, peakSpeed={peakSpeedAllSamples:F5} m/s " +
                 $"(index {peakSpeedIndex}), onsetThreshold={onsetThreshold:F5} m/s " +
                 $"({Mathf.Clamp(movementOnsetSpeedFraction, 0.001f, 0.5f):P1} of peak), " +
                 $"requiredConsecutiveSamples={confirmationSamples}, " +
-                $"longestRunAboveThreshold={longestRun} " +
-                $"(starts at index {longestRunStart}). " +
-                $"If longestRun is smaller than requiredConsecutiveSamples, the onset confirmation rule is the cause.");
+                $"longestRunAboveThreshold={longestRun} (starts at index {longestRunStart}).");
 
             return new ReachingSmoothnessMetrics(
                 true, false, 0f, 0f, rawSampleCount,
@@ -340,59 +333,110 @@ public sealed class ReachingSmoothnessEvaluator
         float duration = (endIndex - startIndex) * dt;
         float amplitude = Vector3.Distance(
             smoothedPositions[startIndex], smoothedPositions[endIndex]);
+        analysisSampleCount = segmentSampleCount;
+        durationSeconds = duration;
+        amplitudeMeters = amplitude;
 
-        // The amplitude normalization is undefined for a near-zero displacement.
-        if (duration <= 0.000001f || amplitude <= 0.00001f)
+        if (duration <= 0.000001f)
         {
             Debug.LogWarning(
-                $"[SmoothnessDiagnostic] REJECTED: MovementAmplitudeOrDurationTooSmall. " +
-                $"duration={duration:F6}s, amplitude={amplitude:F8}m, " +
-                $"analysisSamples={segmentSampleCount}.");
+                $"[SmoothnessDiagnostic] REJECTED: MovementDurationTooSmall. " +
+                $"duration={duration:F8}s, analysisSamples={segmentSampleCount}.");
             return new ReachingSmoothnessMetrics(
                 true, false, 0f, 0f, rawSampleCount,
                 1f / dt, segmentSampleCount, duration, amplitude);
         }
 
-        analysisSampleCount = segmentSampleCount;
-        durationSeconds = duration;
-        amplitudeMeters = amplitude;
-
-        // Hogan & Sternad's positive dimensionless squared-jerk cost, extended
-        // to 3D by summing squared Cartesian jerk components.
-        double integratedSquaredJerk = 0.0;
-        for (int i = startIndex; i < endIndex; i++)
-        {
-            double jerkSquaredA = jerks[i].sqrMagnitude;
-            double jerkSquaredB = jerks[i + 1].sqrMagnitude;
-            integratedSquaredJerk += 0.5 * (jerkSquaredA + jerkSquaredB) * dt;
-        }
-
-        double durationToFifth = Math.Pow(duration, 5.0);
-        double amplitudeSquared = (double)amplitude * amplitude;
-        double dimensionlessJerk = durationToFifth * integratedSquaredJerk / amplitudeSquared;
-        if (IsFinite(dimensionlessJerk) && dimensionlessJerk >= 0.0)
-        {
-            dimensionlessSquaredJerk = (float)dimensionlessJerk;
-            jerkValid = IsFinite(dimensionlessSquaredJerk);
-        }
-
-        // SPARC uses the same movement segment, operating on speed rather than jerk.
-        // It is calculated independently so one metric may remain valid if the other fails.
         float[] segmentSpeeds = new float[segmentSampleCount];
         Array.Copy(speeds, startIndex, segmentSpeeds, 0, segmentSampleCount);
-        float sampleRateHz = 1f / dt;
-        if (TryCalculateSparc(segmentSpeeds, sampleRateHz, out float sparcResult))
+
+        // 1. Path length ratio: smoothed polyline length divided by endpoint chord.
+        // Using the same smoothed positions as the derivative estimator avoids
+        // allowing tiny physics-position jitter to dominate the path-length estimate.
+        double actualPathLength = 0.0;
+        for (int i = startIndex + 1; i <= endIndex; i++)
+            actualPathLength += Vector3.Distance(smoothedPositions[i - 1], smoothedPositions[i]);
+
+        float actualPathLengthMeters = (float)actualPathLength;
+        float pathLengthRatio = 0f;
+        bool pathLengthRatioValid = false;
+        if (amplitude > 0.00001f && IsFinite(actualPathLengthMeters) && actualPathLengthMeters > 0f)
         {
-            sparc = sparcResult;
-            sparcValid = IsFinite(sparc);
+            pathLengthRatio = Mathf.Max(1f, actualPathLengthMeters / amplitude);
+            pathLengthRatioValid = IsFinite(pathLengthRatio);
         }
+
+        // 2. Peak-to-mean speed ratio, computed from the same segmented Cartesian
+        // speed profile. It is dimensionless and should be >= 1 (up to rounding).
+        double speedSum = 0.0;
+        float peakSegmentSpeed = 0f;
+        for (int i = 0; i < segmentSpeeds.Length; i++)
+        {
+            speedSum += segmentSpeeds[i];
+            peakSegmentSpeed = Mathf.Max(peakSegmentSpeed, segmentSpeeds[i]);
+        }
+
+        float meanSegmentSpeed = segmentSpeeds.Length > 0
+            ? (float)(speedSum / segmentSpeeds.Length)
+            : 0f;
+        float peakToMeanSpeedRatio = 0f;
+        bool peakToMeanSpeedRatioValid = false;
+        if (meanSegmentSpeed > 0.000001f && IsFinite(peakSegmentSpeed) && IsFinite(meanSegmentSpeed))
+        {
+            peakToMeanSpeedRatio = peakSegmentSpeed / meanSegmentSpeed;
+            peakToMeanSpeedRatioValid = IsFinite(peakToMeanSpeedRatio);
+        }
+
+        // 3. Speed-profile shape: resample v(t)/v_peak to 101 normalized-time samples
+        // and compare it with the normalized minimum-jerk reference speed profile.
+        // x(u)=10u^3-15u^4+6u^5 => v(u) normalized to its peak = 16u^2(1-u)^2.
+        bool speedProfileShapeValid = TryCalculateMinimumJerkSpeedProfileError(
+            segmentSpeeds,
+            out float[] normalizedSpeedProfile,
+            out float minimumJerkProfileRmse,
+            out float minimumJerkProfileCorrelation,
+            out bool minimumJerkProfileCorrelationValid);
+
+        // 4. Cartesian dimensionless squared jerk. Amplitude normalization is
+        // undefined for a near-zero endpoint displacement, so only this metric
+        // (and the path ratio) are invalidated by that condition.
+        bool jerkValid = false;
+        float dimensionlessSquaredJerk = 0f;
+        if (amplitude > 0.00001f)
+        {
+            double integratedSquaredJerk = 0.0;
+            for (int i = startIndex; i < endIndex; i++)
+            {
+                double jerkSquaredA = jerks[i].sqrMagnitude;
+                double jerkSquaredB = jerks[i + 1].sqrMagnitude;
+                integratedSquaredJerk += 0.5 * (jerkSquaredA + jerkSquaredB) * dt;
+            }
+
+            double dimensionlessJerk = Math.Pow(duration, 5.0) * integratedSquaredJerk /
+                                       ((double)amplitude * amplitude);
+            if (IsFinite(dimensionlessJerk) && dimensionlessJerk >= 0.0)
+            {
+                dimensionlessSquaredJerk = (float)dimensionlessJerk;
+                jerkValid = IsFinite(dimensionlessSquaredJerk);
+            }
+        }
+        else
+        {
+            Debug.LogWarning(
+                $"[SmoothnessDiagnostic] Jerk/path ratio invalid: endpoint amplitude too small " +
+                $"({amplitude:F8} m), while speed-profile metrics may still be valid.");
+        }
+
+        // 5. SPARC is calculated independently on the same reaching speed profile.
+        bool sparcValid = TryCalculateSparc(segmentSpeeds, sampleRateHz, out float sparcResult);
+        float sparc = sparcValid ? sparcResult : 0f;
 
         if (!jerkValid)
         {
             Debug.LogWarning(
                 $"[SmoothnessDiagnostic] Jerk calculation returned an invalid value. " +
                 $"duration={duration:F4}s, amplitude={amplitude:F5}m, " +
-                $"analysisSamples={segmentSampleCount}, integratedSquaredJerk={integratedSquaredJerk:E6}.");
+                $"analysisSamples={segmentSampleCount}.");
         }
 
         if (!sparcValid)
@@ -413,7 +457,93 @@ public sealed class ReachingSmoothnessEvaluator
             analysisSampleCount,
             durationSeconds,
             amplitudeMeters,
-            sparcValid);
+            sparcValid,
+            pathLengthRatioValid,
+            pathLengthRatio,
+            actualPathLengthMeters,
+            amplitude,
+            peakToMeanSpeedRatioValid,
+            peakToMeanSpeedRatio,
+            peakSegmentSpeed,
+            meanSegmentSpeed,
+            speedProfileShapeValid,
+            minimumJerkProfileRmse,
+            minimumJerkProfileCorrelation,
+            minimumJerkProfileCorrelationValid,
+            normalizedSpeedProfile);
+    }
+
+    private static bool TryCalculateMinimumJerkSpeedProfileError(
+        float[] inputSpeeds,
+        out float[] normalizedProfile,
+        out float rmse,
+        out float correlation,
+        out bool correlationValid)
+    {
+        normalizedProfile = new float[0];
+        rmse = 0f;
+        correlation = 0f;
+        correlationValid = false;
+
+        if (inputSpeeds == null || inputSpeeds.Length < 9)
+            return false;
+
+        float peak = 0f;
+        for (int i = 0; i < inputSpeeds.Length; i++)
+            peak = Mathf.Max(peak, inputSpeeds[i]);
+        if (!IsFinite(peak) || peak <= 0.000001f)
+            return false;
+
+        normalizedProfile = new float[NormalizedSpeedProfileSampleCount];
+        double observedMean = 0.0;
+        double referenceMean = 0.0;
+        double squaredErrorSum = 0.0;
+
+        for (int sample = 0; sample < NormalizedSpeedProfileSampleCount; sample++)
+        {
+            float normalizedTime = sample / (float)(NormalizedSpeedProfileSampleCount - 1);
+            float sourcePosition = normalizedTime * (inputSpeeds.Length - 1);
+            int lower = Mathf.Clamp(Mathf.FloorToInt(sourcePosition), 0, inputSpeeds.Length - 1);
+            int upper = Mathf.Min(lower + 1, inputSpeeds.Length - 1);
+            float fraction = sourcePosition - lower;
+            float interpolatedSpeed = Mathf.Lerp(inputSpeeds[lower], inputSpeeds[upper], fraction);
+            float normalizedSpeed = Mathf.Clamp01(interpolatedSpeed / peak);
+            normalizedProfile[sample] = normalizedSpeed;
+
+            double referenceSpeed = 16.0 * normalizedTime * normalizedTime *
+                                    (1.0 - normalizedTime) * (1.0 - normalizedTime);
+            observedMean += normalizedSpeed;
+            referenceMean += referenceSpeed;
+            double difference = normalizedSpeed - referenceSpeed;
+            squaredErrorSum += difference * difference;
+        }
+
+        int count = NormalizedSpeedProfileSampleCount;
+        observedMean /= count;
+        referenceMean /= count;
+        rmse = (float)Math.Sqrt(squaredErrorSum / count);
+
+        double covariance = 0.0;
+        double observedVariance = 0.0;
+        double referenceVariance = 0.0;
+        for (int sample = 0; sample < count; sample++)
+        {
+            float normalizedTime = sample / (float)(count - 1);
+            double referenceSpeed = 16.0 * normalizedTime * normalizedTime *
+                                    (1.0 - normalizedTime) * (1.0 - normalizedTime);
+            double observedDifference = normalizedProfile[sample] - observedMean;
+            double referenceDifference = referenceSpeed - referenceMean;
+            covariance += observedDifference * referenceDifference;
+            observedVariance += observedDifference * observedDifference;
+            referenceVariance += referenceDifference * referenceDifference;
+        }
+
+        correlationValid = observedVariance > 1e-12 && referenceVariance > 1e-12;
+        if (correlationValid)
+            correlation = (float)(covariance / Math.Sqrt(observedVariance * referenceVariance));
+
+        return IsFinite(rmse) && IsFinite(normalizedProfile[0]) &&
+               (correlationValid ? IsFinite(correlation) : true);
     }
 
     private bool TryEstimatePositionVelocityAndJerk(
@@ -743,8 +873,24 @@ public struct ReachingSmoothnessMetrics
     public float DurationSeconds { get; }
     public float AmplitudeMeters { get; }
 
+    public bool PathLengthRatioValid { get; }
+    public float PathLengthRatio { get; }
+    public float ActualPathLengthMeters { get; }
+    public float StraightLineDistanceMeters { get; }
+
+    public bool PeakToMeanSpeedRatioValid { get; }
+    public float PeakToMeanSpeedRatio { get; }
+    public float PeakSpeedMetersPerSecond { get; }
+    public float MeanSpeedMetersPerSecond { get; }
+
+    public bool SpeedProfileShapeValid { get; }
+    public float MinimumJerkSpeedProfileRmse { get; }
+    public float MinimumJerkSpeedProfileCorrelation { get; }
+    public bool MinimumJerkSpeedProfileCorrelationValid { get; }
+    public float[] NormalizedSpeedProfile { get; }
+
     public static ReachingSmoothnessMetrics Empty => new ReachingSmoothnessMetrics(
-        false, false, 0f, 0f, 0, 0f, 0, 0f, 0f, false);
+        false, false, 0f, 0f, 0, 0f, 0, 0f, 0f);
 
     public ReachingSmoothnessMetrics(
         bool reachedTarget,
@@ -756,7 +902,20 @@ public struct ReachingSmoothnessMetrics
         int analysisSampleCount,
         float durationSeconds,
         float amplitudeMeters,
-        bool sparcValid = false)
+        bool sparcValid = false,
+        bool pathLengthRatioValid = false,
+        float pathLengthRatio = 0f,
+        float actualPathLengthMeters = 0f,
+        float straightLineDistanceMeters = 0f,
+        bool peakToMeanSpeedRatioValid = false,
+        float peakToMeanSpeedRatio = 0f,
+        float peakSpeedMetersPerSecond = 0f,
+        float meanSpeedMetersPerSecond = 0f,
+        bool speedProfileShapeValid = false,
+        float minimumJerkSpeedProfileRmse = 0f,
+        float minimumJerkSpeedProfileCorrelation = 0f,
+        bool minimumJerkSpeedProfileCorrelationValid = false,
+        float[] normalizedSpeedProfile = null)
     {
         ReachedTarget = reachedTarget;
         DimensionlessJerkValid = dimensionlessJerkValid;
@@ -768,5 +927,21 @@ public struct ReachingSmoothnessMetrics
         AnalysisSampleCount = analysisSampleCount;
         DurationSeconds = durationSeconds;
         AmplitudeMeters = amplitudeMeters;
+
+        PathLengthRatioValid = pathLengthRatioValid;
+        PathLengthRatio = pathLengthRatio;
+        ActualPathLengthMeters = actualPathLengthMeters;
+        StraightLineDistanceMeters = straightLineDistanceMeters;
+
+        PeakToMeanSpeedRatioValid = peakToMeanSpeedRatioValid;
+        PeakToMeanSpeedRatio = peakToMeanSpeedRatio;
+        PeakSpeedMetersPerSecond = peakSpeedMetersPerSecond;
+        MeanSpeedMetersPerSecond = meanSpeedMetersPerSecond;
+
+        SpeedProfileShapeValid = speedProfileShapeValid;
+        MinimumJerkSpeedProfileRmse = minimumJerkSpeedProfileRmse;
+        MinimumJerkSpeedProfileCorrelation = minimumJerkSpeedProfileCorrelation;
+        MinimumJerkSpeedProfileCorrelationValid = minimumJerkSpeedProfileCorrelationValid;
+        NormalizedSpeedProfile = normalizedSpeedProfile ?? new float[0];
     }
 }

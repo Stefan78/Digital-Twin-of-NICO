@@ -136,8 +136,21 @@ public class NicoAgentReach2 : Agent
     [Tooltip("Maximum accumulated target-step command per decision, in ArticulationDrive target units (degrees for revolute joints). This limits the per-decision target increment, not the total joint range.")]
     [SerializeField, Min(0f)] private float maxAccumulatedChange = 2f;
 
-    [Tooltip("How quickly the accumulated target-step command changes in response to the NN action.")]
+    [Tooltip("Fallback action-change magnitude used when the ML-Agents training YAML does not provide 'action_change_magnitude'. During training, the YAML value overrides this Inspector value at every episode reset. During ONNX inference without a trainer, this Inspector value is used.")]
     [SerializeField, Min(0f)] private float actionChangeMagnitude = 0.3f;
+
+    // ML-Agents EnvironmentParameters allow these controller settings to be
+    // supplied by nico_train.yaml without rebuilding the Unity scene.
+    private const string ActionChangeMagnitudeParameterName = "action_change_magnitude";
+    private const string MaxAccumulatedChangeParameterName = "max_accumulated_change";
+
+    // Effective values used by observations and actions. Inspector fields above
+    // remain the fallback values for inference/evaluation without a trainer.
+    private float effectiveActionChangeMagnitude;
+    private float effectiveMaxAccumulatedChange;
+    private bool hasLoggedEffectiveActionParameters;
+    private float lastLoggedActionChangeMagnitude;
+    private float lastLoggedMaxAccumulatedChange;
 
     // ---------------------------------------------------------------------
     // STALL DETECTION
@@ -238,6 +251,7 @@ public class NicoAgentReach2 : Agent
 
     private void Awake()
     {
+        base.Awake();
         // BehaviorParameters hides its deterministic-inference flag in some
         // ML-Agents versions. Set it before Agent.OnEnable/LazyInitialize creates
         // the policy, using reflection to remain compatible across package versions.
@@ -318,6 +332,13 @@ public class NicoAgentReach2 : Agent
     public override void Initialize()
     {
         base.Initialize();
+
+        // Initialize runtime values from Inspector fallbacks. OnEpisodeBegin()
+        // replaces them with trainer-supplied EnvironmentParameters when present.
+        effectiveActionChangeMagnitude = SanitizeNonNegativeActionParameter(
+            actionChangeMagnitude, actionChangeMagnitude, ActionChangeMagnitudeParameterName);
+        effectiveMaxAccumulatedChange = SanitizeNonNegativeActionParameter(
+            maxAccumulatedChange, maxAccumulatedChange, MaxAccumulatedChangeParameterName);
 
         if (GetComponent<ArticulationBody>() == null)
         {
@@ -443,6 +464,88 @@ public class NicoAgentReach2 : Agent
         }
     }
 
+    private static float SanitizeNonNegativeActionParameter(
+        float requestedValue,
+        float fallbackValue,
+        string parameterName)
+    {
+        if (float.IsNaN(requestedValue) || float.IsInfinity(requestedValue))
+        {
+            Debug.LogWarning(
+                $"[NicoAgentReach] Environment parameter '{parameterName}' was not finite. " +
+                $"Using fallback value {fallbackValue}.");
+            requestedValue = fallbackValue;
+        }
+
+        if (requestedValue < 0f)
+        {
+            Debug.LogWarning(
+                $"[NicoAgentReach] Environment parameter '{parameterName}' was negative ({requestedValue}). " +
+                "Clamping it to 0.");
+            requestedValue = 0f;
+        }
+
+        return requestedValue;
+    }
+
+    private void RefreshActionControlParametersFromEnvironment()
+    {
+        float requestedActionChangeMagnitude = actionChangeMagnitude;
+        float requestedMaxAccumulatedChange = maxAccumulatedChange;
+
+        try
+        {
+            var environmentParameters = Academy.Instance.EnvironmentParameters;
+            requestedActionChangeMagnitude = environmentParameters.GetWithDefault(
+                ActionChangeMagnitudeParameterName, actionChangeMagnitude);
+            requestedMaxAccumulatedChange = environmentParameters.GetWithDefault(
+                MaxAccumulatedChangeParameterName, maxAccumulatedChange);
+        }
+        catch (Exception exception)
+        {
+            // Inspector fallbacks keep inference/evaluation usable if the environment
+            // parameter service is unavailable in a particular package configuration.
+            Debug.LogWarning(
+                "[NicoAgentReach] Could not read ML-Agents EnvironmentParameters. " +
+                "Using Inspector fallback values. Details: " + exception.Message);
+        }
+
+        effectiveActionChangeMagnitude = SanitizeNonNegativeActionParameter(
+            requestedActionChangeMagnitude, actionChangeMagnitude, ActionChangeMagnitudeParameterName);
+        effectiveMaxAccumulatedChange = SanitizeNonNegativeActionParameter(
+            requestedMaxAccumulatedChange, maxAccumulatedChange, MaxAccumulatedChangeParameterName);
+
+        bool changed = !hasLoggedEffectiveActionParameters ||
+            !Mathf.Approximately(effectiveActionChangeMagnitude, lastLoggedActionChangeMagnitude) ||
+            !Mathf.Approximately(effectiveMaxAccumulatedChange, lastLoggedMaxAccumulatedChange);
+
+        if (changed)
+        {
+            Debug.Log(
+                "[NicoAgentReach] Effective incremental joint-control parameters: " +
+                $"action_change_magnitude={effectiveActionChangeMagnitude:G6}, " +
+                $"max_accumulated_change={effectiveMaxAccumulatedChange:G6}. " +
+                "Values are read from ML-Agents EnvironmentParameters at episode reset; " +
+                "Inspector fields are the fallback when a YAML key is absent (e.g. standalone ONNX inference).");
+
+            if (effectiveActionChangeMagnitude <= 0f)
+            {
+                Debug.LogWarning(
+                    "[NicoAgentReach] action_change_magnitude is 0. The policy cannot modify its accumulated joint commands.");
+            }
+
+            if (effectiveMaxAccumulatedChange <= 0f)
+            {
+                Debug.LogWarning(
+                    "[NicoAgentReach] max_accumulated_change is 0. The accumulated joint commands are clamped to zero.");
+            }
+
+            lastLoggedActionChangeMagnitude = effectiveActionChangeMagnitude;
+            lastLoggedMaxAccumulatedChange = effectiveMaxAccumulatedChange;
+            hasLoggedEffectiveActionParameters = true;
+        }
+    }
+
     public override void OnEpisodeBegin()
     {
         episodeSteps = 0;
@@ -453,6 +556,12 @@ public class NicoAgentReach2 : Agent
 
         if (fixedEvaluationRunComplete)
             return;
+
+        // Read controller settings at every episode reset. This is the canonical
+        // ML-Agents pattern and also permits YAML curriculum/randomization to
+        // change either value between episodes. When a key is absent, the
+        // corresponding Inspector field remains the fallback.
+        RefreshActionControlParametersFromEnvironment();
 
         // Training uses the currently unlocked curriculum region. Fixed evaluation
         // bypasses curriculum and samples from the same full configured region on
@@ -501,7 +610,7 @@ public class NicoAgentReach2 : Agent
 
         // 2. Observe accumulated action-change commands for ALL right-hand joints.
         // Fixed joints have no NN command, so their accumulated change is zero.
-        float changeScale = Mathf.Max(maxAccumulatedChange, 0.0001f);
+        float changeScale = Mathf.Max(effectiveMaxAccumulatedChange, 0.0001f);
         foreach (ArticulationBody joint in jointController.RightHandJoints)
         {
             jointController.CurrentJointChanges.TryGetValue(joint, out float accumulatedChange);
@@ -546,9 +655,9 @@ public class NicoAgentReach2 : Agent
             // Incremental controller: NN output changes a bounded target-step command.
             float previousChange = jointController.CurrentJointChanges[joint];
             jointController.CurrentJointChanges[joint] = Mathf.Clamp(
-                previousChange + action * actionChangeMagnitude,
-                -maxAccumulatedChange,
-                maxAccumulatedChange);
+                previousChange + action * effectiveActionChangeMagnitude,
+                -effectiveMaxAccumulatedChange,
+                effectiveMaxAccumulatedChange);
 
             float newTarget = Mathf.Clamp(
                 joint.xDrive.target + jointController.CurrentJointChanges[joint],
@@ -557,7 +666,7 @@ public class NicoAgentReach2 : Agent
 
             jointController.SetJointTarget(joint, newTarget);
 
-            float normalizer = Mathf.Max(maxAccumulatedChange, 0.0001f);
+            float normalizer = Mathf.Max(effectiveMaxAccumulatedChange, 0.0001f);
             smoothnessSum += Mathf.Abs(jointController.CurrentJointChanges[joint] - previousChange) / normalizer;
             movementSum += Mathf.Abs(jointController.CurrentJointChanges[joint]) / normalizer;
             controlledJointCount++;

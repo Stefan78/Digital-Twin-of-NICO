@@ -1679,7 +1679,7 @@ MonoBehaviour:
     VectorActionDescriptions: []
     VectorActionSpaceType: 1
     hasUpgradedBrainParametersWithActionSpec: 1
-  m_Model: {fileID: 5022602860645237092, guid: a79daf79e6541ba45ac1d12cdb6ffd2a, type: 3}
+  m_Model: {fileID: 5022602860645237092, guid: 65155c23bccdf474b953b03bc7bf5bf3, type: 3}
   m_InferenceDevice: 0
   m_BehaviorType: 0
   m_BehaviorName: NICO
@@ -8135,8 +8135,8 @@ MonoBehaviour:
   reachBonus: 1
   smoothnessWeight: 0.01
   movementWeight: 0.005
-  maxAccumulatedChange: 2
-  actionChangeMagnitude: 0.3
+  maxAccumulatedChange: 3
+  actionChangeMagnitude: 0.4
   noProgressStepsToEndEpisode: 100
   noProgressEpsilon: 0.001
   evaluationPositionTolerance: 0.05

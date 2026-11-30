@@ -55,7 +55,59 @@ public static class EvaluationMetricsReporter
                 StatAggregationMethod.Average);
         }
 
-        if (smoothness.DimensionlessJerkValid || smoothness.SparcValid)
+        // Geometric path efficiency. Ratio = smoothed Cartesian path length /
+        // straight-line endpoint displacement; 1 is the geometric lower bound.
+        recorder.Add(
+            "Trajectory/PathLengthRatioValid",
+            smoothness.PathLengthRatioValid ? 1f : 0f,
+            StatAggregationMethod.Average);
+        if (smoothness.PathLengthRatioValid)
+        {
+            recorder.Add("Trajectory/PathLengthRatio", smoothness.PathLengthRatio, StatAggregationMethod.Average);
+            recorder.Add("Trajectory/ActualPathLengthMeters", smoothness.ActualPathLengthMeters, StatAggregationMethod.Average);
+            recorder.Add("Trajectory/StraightLineDistanceMeters", smoothness.StraightLineDistanceMeters, StatAggregationMethod.Average);
+        }
+
+        // Peak-to-mean speed ratio: dimensionless, >= 1; a larger value means
+        // the speed profile has a higher peak relative to its time-average.
+        recorder.Add(
+            "Trajectory/PeakToMeanSpeedRatioValid",
+            smoothness.PeakToMeanSpeedRatioValid ? 1f : 0f,
+            StatAggregationMethod.Average);
+        if (smoothness.PeakToMeanSpeedRatioValid)
+        {
+            recorder.Add("Trajectory/PeakToMeanSpeedRatio", smoothness.PeakToMeanSpeedRatio, StatAggregationMethod.Average);
+            recorder.Add("Trajectory/PeakSpeedMetersPerSecond", smoothness.PeakSpeedMetersPerSecond, StatAggregationMethod.Average);
+            recorder.Add("Trajectory/MeanSpeedMetersPerSecond", smoothness.MeanSpeedMetersPerSecond, StatAggregationMethod.Average);
+        }
+
+        // Speed profile comparison against the normalized minimum-jerk reference
+        // v_ref(u) = 16*u^2*(1-u)^2. RMSE is 0 for an exact match; lower is closer.
+        recorder.Add(
+            "SpeedProfile/MinimumJerkReferenceValid",
+            smoothness.SpeedProfileShapeValid ? 1f : 0f,
+            StatAggregationMethod.Average);
+        if (smoothness.SpeedProfileShapeValid)
+        {
+            recorder.Add(
+                "SpeedProfile/MinimumJerkReferenceRMSE",
+                smoothness.MinimumJerkSpeedProfileRmse,
+                StatAggregationMethod.Average);
+        }
+
+        recorder.Add(
+            "SpeedProfile/MinimumJerkReferenceCorrelationValid",
+            smoothness.MinimumJerkSpeedProfileCorrelationValid ? 1f : 0f,
+            StatAggregationMethod.Average);
+        if (smoothness.MinimumJerkSpeedProfileCorrelationValid)
+        {
+            recorder.Add(
+                "SpeedProfile/MinimumJerkReferenceCorrelation",
+                smoothness.MinimumJerkSpeedProfileCorrelation,
+                StatAggregationMethod.Average);
+        }
+
+        if (smoothness.DimensionlessJerkValid || smoothness.SparcValid || smoothness.PathLengthRatioValid || smoothness.PeakToMeanSpeedRatioValid || smoothness.SpeedProfileShapeValid)
         {
             recorder.Add(
                 "Smoothness/ReachTrajectoryDurationSeconds",

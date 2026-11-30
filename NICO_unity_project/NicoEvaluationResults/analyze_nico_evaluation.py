@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Compare per-episode CSVs produced by NicoAgentReach2 fixed evaluation mode.
 
+In addition to scalar metrics, this reads the semicolon-delimited 101-sample
+NormalizedSpeedProfile101 column to plot per-episode speed curves, run means,
+variability bands, and the peak-normalized minimum-jerk reference.
+
 Usage:
     python analyze_nico_evaluation.py /path/to/NicoEvaluationResults
     python analyze_nico_evaluation.py run_a.csv run_b.csv
@@ -51,6 +55,18 @@ NUMERIC_COLUMNS = [
     "PhysicsSamplingFrequencyHz",
     "FixedDeltaTime",
     "TimeScale",
+    "PathLengthRatioValid",
+    "PathLengthRatio",
+    "ActualPathLengthMeters",
+    "StraightLineDistanceMeters",
+    "PeakToMeanSpeedRatioValid",
+    "PeakToMeanSpeedRatio",
+    "PeakSpeedMetersPerSecond",
+    "MeanSpeedMetersPerSecond",
+    "SpeedProfileShapeValid",
+    "MinimumJerkSpeedProfileRMSE",
+    "MinimumJerkSpeedProfileCorrelationValid",
+    "MinimumJerkSpeedProfileCorrelation",
 ]
 
 METRICS = {
@@ -63,6 +79,14 @@ METRICS = {
     "Initial target distance (m)": ("InitialTargetDistanceM", None),
     "Episode decisions": ("DecisionSteps", None),
     "Episode cumulative reward (diagnostic only)": ("CumulativeReward", None),
+    "Path length ratio (lower is straighter; ideal = 1)": ("PathLengthRatio", "PathLengthRatioValid"),
+    "Actual smoothed path length (m)": ("ActualPathLengthMeters", "PathLengthRatioValid"),
+    "Straight-line reaching displacement (m)": ("StraightLineDistanceMeters", "PathLengthRatioValid"),
+    "Peak-to-mean speed ratio": ("PeakToMeanSpeedRatio", "PeakToMeanSpeedRatioValid"),
+    "Peak speed (m/s)": ("PeakSpeedMetersPerSecond", "PeakToMeanSpeedRatioValid"),
+    "Mean speed (m/s)": ("MeanSpeedMetersPerSecond", "PeakToMeanSpeedRatioValid"),
+    "Minimum-jerk speed-profile RMSE (lower is closer)": ("MinimumJerkSpeedProfileRMSE", "SpeedProfileShapeValid"),
+    "Minimum-jerk speed-profile correlation (higher is closer)": ("MinimumJerkSpeedProfileCorrelation", "MinimumJerkSpeedProfileCorrelationValid"),
 }
 
 
@@ -313,6 +337,146 @@ def make_success_plot(runs: list[pd.DataFrame], output_path: Path) -> None:
     plt.close(fig)
 
 
+def parse_normalized_speed_profile(value: object) -> np.ndarray:
+    """Decode the semicolon-delimited 101-point normalized speed curve in the episode CSV."""
+    if not isinstance(value, str) or not value.strip():
+        return np.array([], dtype=float)
+    try:
+        values = np.asarray([float(part) for part in value.split(";") if part.strip()], dtype=float)
+    except ValueError:
+        return np.array([], dtype=float)
+    if values.size != 101 or not np.all(np.isfinite(values)):
+        return np.array([], dtype=float)
+    return values
+
+
+def minimum_jerk_speed_reference() -> np.ndarray:
+    """Peak-normalized speed for x(u)=10u^3-15u^4+6u^5."""
+    u = np.linspace(0.0, 1.0, 101)
+    return 16.0 * (u ** 2) * ((1.0 - u) ** 2)
+
+
+def profile_rmse(profile: np.ndarray, reference: np.ndarray) -> float:
+    if profile.size != reference.size or profile.size == 0:
+        return math.nan
+    return float(np.sqrt(np.mean((profile - reference) ** 2)))
+
+
+def profile_correlation(profile: np.ndarray, reference: np.ndarray) -> float:
+    if profile.size != reference.size or profile.size < 2:
+        return math.nan
+    if np.std(profile) <= 1e-12 or np.std(reference) <= 1e-12:
+        return math.nan
+    return float(np.corrcoef(profile, reference)[0, 1])
+
+
+def extract_profiles(frame: pd.DataFrame) -> list[tuple[int, np.ndarray]]:
+    if "NormalizedSpeedProfile101" not in frame.columns:
+        return []
+    profiles: list[tuple[int, np.ndarray]] = []
+    for _, row in frame.iterrows():
+        if "SpeedProfileShapeValid" in frame.columns and pd.notna(row.get("SpeedProfileShapeValid")):
+            if int(row.get("SpeedProfileShapeValid", 0)) != 1:
+                continue
+        profile = parse_normalized_speed_profile(row.get("NormalizedSpeedProfile101"))
+        if profile.size:
+            episode = int(row["Episode"]) if pd.notna(row.get("Episode")) else -1
+            profiles.append((episode, profile))
+    return profiles
+
+
+def make_speed_profile_plots(runs: list[pd.DataFrame], output_dir: Path) -> None:
+    """Plot individual normalized speed curves and compare run means to minimum jerk."""
+    time_axis = np.linspace(0.0, 1.0, 101)
+    reference = minimum_jerk_speed_reference()
+    mean_comparison: list[tuple[str, np.ndarray]] = []
+    diagnostic_rows: list[dict[str, object]] = []
+
+    for frame in runs:
+        label = str(frame["RunLabel"].iloc[0])
+        profiles = extract_profiles(frame)
+        if not profiles:
+            warnings.warn(
+                f"No valid 101-point speed profiles found for {label}. "
+                "Re-evaluate with the updated Unity CSV logger to export profiles."
+            )
+            continue
+
+        matrix = np.vstack([profile for _, profile in profiles])
+        mean_profile = np.mean(matrix, axis=0)
+        std_profile = np.std(matrix, axis=0, ddof=1) if matrix.shape[0] > 1 else np.zeros(matrix.shape[1])
+        mean_comparison.append((label, mean_profile))
+
+        fig, ax = plt.subplots(figsize=(9, 5))
+        for _, profile in profiles:
+            ax.plot(time_axis, profile, alpha=0.12, linewidth=0.8)
+        ax.fill_between(
+            time_axis,
+            np.clip(mean_profile - std_profile, 0.0, 1.0),
+            np.clip(mean_profile + std_profile, 0.0, 1.0),
+            alpha=0.18,
+            label="Mean ± 1 SD",
+        )
+        ax.plot(time_axis, mean_profile, linewidth=2.2, label="Run mean")
+        ax.plot(time_axis, reference, linestyle="--", linewidth=1.8,
+                label="Ideal minimum-jerk reference")
+        ax.set_xlim(0.0, 1.0)
+        ax.set_ylim(bottom=0.0, top=1.05)
+        ax.set_xlabel("Normalized reaching time")
+        ax.set_ylabel("Speed / peak speed")
+        ax.set_title(f"Normalized reaching speed profiles — {label} (N={len(profiles)})")
+        ax.grid(alpha=0.25)
+        ax.legend()
+        fig.tight_layout()
+        safe_label = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in label)
+        fig.savefig(output_dir / f"speed_profile_{safe_label}.png", dpi=160)
+        plt.close(fig)
+
+        for episode, profile in profiles:
+            diagnostic_rows.append({
+                "RunLabel": label,
+                "Episode": episode,
+                "RecomputedMinimumJerkRMSE": profile_rmse(profile, reference),
+                "RecomputedMinimumJerkCorrelation": profile_correlation(profile, reference),
+                "LoggedPeakToMeanSpeedRatio": (
+                    float(frame.loc[frame["Episode"] == episode, "PeakToMeanSpeedRatio"].iloc[0])
+                    if "PeakToMeanSpeedRatio" in frame.columns
+                    and (frame["Episode"] == episode).any()
+                    and pd.notna(frame.loc[frame["Episode"] == episode, "PeakToMeanSpeedRatio"].iloc[0])
+                    else math.nan
+                ),
+                "LoggedPathLengthRatio": (
+                    float(frame.loc[frame["Episode"] == episode, "PathLengthRatio"].iloc[0])
+                    if "PathLengthRatio" in frame.columns
+                    and (frame["Episode"] == episode).any()
+                    and pd.notna(frame.loc[frame["Episode"] == episode, "PathLengthRatio"].iloc[0])
+                    else math.nan
+                ),
+            })
+
+    if mean_comparison:
+        fig, ax = plt.subplots(figsize=(10, 5.5))
+        for label, mean_profile in mean_comparison:
+            ax.plot(time_axis, mean_profile, linewidth=2, label=label)
+        ax.plot(time_axis, reference, linestyle="--", linewidth=2,
+                label="Ideal minimum-jerk reference")
+        ax.set_xlim(0.0, 1.0)
+        ax.set_ylim(bottom=0.0, top=1.05)
+        ax.set_xlabel("Normalized reaching time")
+        ax.set_ylabel("Speed / peak speed")
+        ax.set_title("Mean normalized reaching speed profile by checkpoint")
+        ax.grid(alpha=0.25)
+        ax.legend()
+        fig.tight_layout()
+        fig.savefig(output_dir / "speed_profile_mean_checkpoint_comparison.png", dpi=160)
+        plt.close(fig)
+
+    if diagnostic_rows:
+        pd.DataFrame(diagnostic_rows).to_csv(
+            output_dir / "speed_profile_per_episode_analysis.csv", index=False
+        )
+
+
 def main() -> int:
     args = parse_args()
     files = collect_files(args.inputs)
@@ -363,6 +527,22 @@ def main() -> int:
     make_boxplot(runs, "SettlingTimeSteps", "StableHoldSuccess",
                  "Settling time (successful episodes only)", "Agent decisions (lower is faster)",
                  output_dir / "settling_time_boxplot.png")
+    make_boxplot(runs, "PathLengthRatio", "PathLengthRatioValid",
+                 "Path length ratio (valid reach episodes)",
+                 "Actual smoothed path / straight-line displacement (ideal = 1)",
+                 output_dir / "path_length_ratio_boxplot.png")
+    make_boxplot(runs, "PeakToMeanSpeedRatio", "PeakToMeanSpeedRatioValid",
+                 "Peak-to-mean speed ratio", "Peak speed / mean speed (dimensionless)",
+                 output_dir / "peak_to_mean_speed_ratio_boxplot.png")
+    make_boxplot(runs, "MinimumJerkSpeedProfileRMSE", "SpeedProfileShapeValid",
+                 "Minimum-jerk speed-profile shape error",
+                 "Normalized speed-profile RMSE (lower is closer)",
+                 output_dir / "minimum_jerk_speed_profile_rmse_boxplot.png")
+    make_boxplot(runs, "MinimumJerkSpeedProfileCorrelation", "MinimumJerkSpeedProfileCorrelationValid",
+                 "Minimum-jerk speed-profile correlation",
+                 "Pearson correlation (higher is closer)",
+                 output_dir / "minimum_jerk_speed_profile_correlation_boxplot.png")
+    make_speed_profile_plots(runs, output_dir)
 
     print(f"Processed {len(runs)} run(s).")
     print(f"Comparison summary: {summary_path}")

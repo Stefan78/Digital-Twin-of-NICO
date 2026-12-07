@@ -1,0 +1,69 @@
+{
+  "joints": [
+    {
+      "jointName": "r_pinky_1",
+      "targetValue": 0.0,
+      "unit": "deg"
+    },
+
+    {
+      "jointName": "r_middle_1",
+      "targetValue": 0.0,
+      "unit": "deg"
+    },
+
+    {
+      "jointName": "r_index_1",
+      "targetValue": 0.0,
+      "unit": "deg"
+    },
+
+    {
+      "jointName": "r_thumb_1",
+      "targetValue": 0.0,
+      "unit": "deg"
+    },
+	
+    {
+      "jointName": "r_thumb_2",
+      "targetValue": 0.0,
+      "unit": "deg"
+    },
+
+    {
+      "jointName": "r_palm",
+      "targetValue": 0.0,
+      "unit": "deg"
+    },
+
+    {
+      "jointName": "r_forearm",
+      "targetValue": 0.0,
+      "unit": "deg"
+    },
+
+    {
+      "jointName": "r_lower_arm",
+      "targetValue": 90.0,
+      "unit": "deg"
+    },
+
+    {
+      "jointName": "r_upper_arm",
+      "targetValue": 90.0,
+      "unit": "deg"
+    },
+
+    {
+      "jointName": "r_collarbone",
+      "targetValue": -5.0,
+      "unit": "deg"
+    },
+
+    {
+      "jointName": "r_shoulder",
+      "targetValue": 0.0,
+      "unit": "deg"
+    }
+  ]
+}

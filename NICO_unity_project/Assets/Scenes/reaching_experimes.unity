@@ -1679,7 +1679,7 @@ MonoBehaviour:
     VectorActionDescriptions: []
     VectorActionSpaceType: 1
     hasUpgradedBrainParametersWithActionSpec: 1
-  m_Model: {fileID: 5022602860645237092, guid: 65155c23bccdf474b953b03bc7bf5bf3, type: 3}
+  m_Model: {fileID: 5022602860645237092, guid: d9f1207b6a7cb5d4e9504d68917b0046, type: 3}
   m_InferenceDevice: 0
   m_BehaviorType: 0
   m_BehaviorName: NICO
@@ -8095,6 +8095,8 @@ MonoBehaviour:
   MaxStep: 0
   autoDetectRightHandJoints: 1
   rightHandJoints: []
+  loadInitialJointPoseFromFile: 1
+  initialJointPoseFileName: NicoInitialJointPose.json
   jointControlSettings:
   - joint: {fileID: 6588012336836055492}
     isFixed: 1
@@ -8135,8 +8137,10 @@ MonoBehaviour:
   reachBonus: 1
   smoothnessWeight: 0.01
   movementWeight: 0.005
-  maxAccumulatedChange: 3
-  actionChangeMagnitude: 0.4
+  jointMotionPenaltyWeight: 0.5
+  applyJointMotionPenaltyOnlyAfterReach: 1
+  maxAccumulatedChange: 2
+  actionChangeMagnitude: 0.3
   noProgressStepsToEndEpisode: 100
   noProgressEpsilon: 0.001
   evaluationPositionTolerance: 0.05

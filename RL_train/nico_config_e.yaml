@@ -1,6 +1,6 @@
 environment_parameters:
-  action_change_magnitude: 0.4
-  max_accumulated_change: 3.0
+  action_change_magnitude: 0.3
+  max_accumulated_change: 2.0
 
 behaviors:
   NICO:
@@ -25,8 +25,8 @@ behaviors:
 
     network_settings:
       normalize: true
-      hidden_units: 128
-      num_layers: 2
+      hidden_units: 64
+      num_layers: 1
 
     reward_signals:
       extrinsic:
@@ -34,6 +34,6 @@ behaviors:
         strength: 1.0
 
     keep_checkpoints: 5
-    max_steps: 10000000
+    max_steps: 20000000
     time_horizon: 128
     summary_freq: 10000

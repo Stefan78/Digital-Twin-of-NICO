@@ -18,6 +18,8 @@ public sealed class FixedEvaluationCsvLogger
     private readonly int requestedEpisodes;
     private string episodesCsvPath;
     private string summaryCsvPath;
+    private string jointCommandProfilesCsvPath;
+    private string swivelProfilesCsvPath;
 
     private readonly List<double> stableHoldSuccess = new List<double>();
     private readonly List<double> reachEvent = new List<double>();
@@ -45,18 +47,75 @@ public sealed class FixedEvaluationCsvLogger
     private readonly List<double> minimumJerkSpeedProfileCorrelationValid = new List<double>();
     private readonly List<double> minimumJerkSpeedProfileCorrelation = new List<double>();
 
+    private readonly List<double> swivelStartAngle = new List<double>();
+    private readonly List<double> swivelReachAngle = new List<double>();
+    private readonly List<double> swivelEndAngle = new List<double>();
+    private readonly List<double> swivelRange = new List<double>();
+    private readonly List<double> swivelTotalAngularTravel = new List<double>();
+    private readonly List<double> swivelValidSampleFraction = new List<double>();
+
+    private sealed class JointMovementColumn
+    {
+        public ArticulationBody Joint;
+        public string JointName;
+        public string Unit;
+        public string HeaderKey;
+    }
+
+    private readonly List<JointMovementColumn> jointMovementColumns =
+        new List<JointMovementColumn>();
+
+    private sealed class JointCommandSample
+    {
+        public int DecisionStep;
+        public bool HasReachedTargetAtSample;
+        public int PostReachDecision;
+        public float[] Commands;
+        public float EffectiveMaxAccumulatedChange;
+    }
+
+    private readonly List<JointCommandSample> currentJointCommandSamples =
+        new List<JointCommandSample>();
+
     private bool completed;
 
     public string EpisodesCsvPath => episodesCsvPath;
     public string SummaryCsvPath => summaryCsvPath;
+    public string JointCommandProfilesCsvPath => jointCommandProfilesCsvPath;
+    public string SwivelProfilesCsvPath => swivelProfilesCsvPath;
 
-    public FixedEvaluationCsvLogger(string requestedRunLabel, int seed, int requestedEpisodeCount)
+    public FixedEvaluationCsvLogger(
+        string requestedRunLabel,
+        int seed,
+        int requestedEpisodeCount,
+        IList<ArticulationBody> trackedJoints)
     {
         runLabel = string.IsNullOrWhiteSpace(requestedRunLabel)
             ? "NICO_evaluation"
             : requestedRunLabel.Trim();
         targetSeed = seed;
         requestedEpisodes = Mathf.Max(1, requestedEpisodeCount);
+
+        if (trackedJoints != null)
+        {
+            HashSet<ArticulationBody> seenJoints = new HashSet<ArticulationBody>();
+            foreach (ArticulationBody joint in trackedJoints)
+            {
+                if (joint == null || joint.dofCount <= 0 || !seenJoints.Add(joint))
+                    continue;
+
+                int jointIndex = jointMovementColumns.Count;
+                string jointName = SanitizeColumnName(joint.name);
+                string unit = joint.jointType == ArticulationJointType.PrismaticJoint ? "m" : "deg";
+                jointMovementColumns.Add(new JointMovementColumn
+                {
+                    Joint = joint,
+                    JointName = joint.name,
+                    Unit = unit,
+                    HeaderKey = jointIndex.ToString("D3", CultureInfo.InvariantCulture) + "__" + jointName
+                });
+            }
+        }
 
         string safeLabel = SanitizeFileName(runLabel);
         string timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff", CultureInfo.InvariantCulture);
@@ -66,12 +125,14 @@ public sealed class FixedEvaluationCsvLogger
 
         episodesCsvPath = Path.Combine(outputDirectory, $"NicoEvalEpisodes_{fileStem}.csv");
         summaryCsvPath = Path.Combine(outputDirectory, $"NicoEvalSummary_{fileStem}.csv");
+        jointCommandProfilesCsvPath = Path.Combine(outputDirectory, $"NicoEvalJointCommandProfiles_{fileStem}.csv");
+        swivelProfilesCsvPath = Path.Combine(outputDirectory, $"NicoEvalSwivelProfiles_{fileStem}.csv");
 
         try
         {
             Directory.CreateDirectory(outputDirectory);
-            File.WriteAllText(
-                episodesCsvPath,
+            StringBuilder header = new StringBuilder();
+            header.Append(
                 "RunLabel,Episode,TargetSeed,TargetWorldX,TargetWorldY,TargetWorldZ," +
                 "InitialTargetDistanceM,DecisionSteps,LegacyReachAndHoldSuccess,CumulativeReward," +
                 "StableHoldSuccess,SettlingTimeSteps,HoldDistanceStdDevValid,HoldDistanceStdDevM,HoldDistanceSampleCount," +
@@ -82,10 +143,52 @@ public sealed class FixedEvaluationCsvLogger
                 "PathLengthRatioValid,PathLengthRatio,ActualPathLengthMeters,StraightLineDistanceMeters," +
                 "PeakToMeanSpeedRatioValid,PeakToMeanSpeedRatio,PeakSpeedMetersPerSecond,MeanSpeedMetersPerSecond," +
                 "SpeedProfileShapeValid,MinimumJerkSpeedProfileRMSE,MinimumJerkSpeedProfileCorrelationValid," +
-                "MinimumJerkSpeedProfileCorrelation,NormalizedSpeedProfile101" + Environment.NewLine,
-                Encoding.UTF8);
+                "MinimumJerkSpeedProfileCorrelation,EpisodeStartToReachNormalizedSpeedProfile101," +
+                "EffectiveActionChangeMagnitude,EffectiveMaxAccumulatedChange," +
+                "SwivelConfigurationValid,SwivelStartAngleValid,SwivelStartAngleDeg," +
+                "SwivelReachAngleValid,SwivelAngleAtReachDeg,SwivelEndAngleValid,SwivelEndAngleDeg," +
+                "SwivelRangeValid,SwivelRangeDeg,SwivelTotalAngularTravelValid,SwivelTotalAngularTravelDeg," +
+                "SwivelValidSampleCount,SwivelInvalidSampleCount,SwivelValidSampleFraction");
+
+            foreach (JointMovementColumn column in jointMovementColumns)
+            {
+                header.Append(",JointMotionValid__").Append(column.HeaderKey);
+                header.Append(",JointTravelFractionOfRange__").Append(column.HeaderKey);
+                header.Append(",JointTotalAbsTravel__").Append(column.HeaderKey).Append("__").Append(column.Unit);
+                header.Append(",JointPostReachMotionValid__").Append(column.HeaderKey);
+                header.Append(",JointPostReachTravelFractionOfRange__").Append(column.HeaderKey);
+                header.Append(",JointPostReachTotalAbsTravel__").Append(column.HeaderKey).Append("__").Append(column.Unit);
+                header.Append(",JointNetDisplacement__").Append(column.HeaderKey).Append("__").Append(column.Unit);
+                header.Append(",JointRangeOfMotion__").Append(column.HeaderKey).Append("__").Append(column.Unit);
+            }
+
+            header.Append(Environment.NewLine);
+            File.WriteAllText(episodesCsvPath, header.ToString(), Encoding.UTF8);
+
+            StringBuilder commandHeader = new StringBuilder();
+            commandHeader.Append(
+                "RunLabel,Episode,DecisionStep,EpisodeReachedTarget,HasReachedTargetAtSample," +
+                "PostReachDecision,PhaseCoordinateValid,NormalizedEpisodePhase,EffectiveMaxAccumulatedChange");
+            foreach (JointMovementColumn column in jointMovementColumns)
+            {
+                commandHeader.Append(",AccumulatedCommand__").Append(column.HeaderKey).Append("__").Append(column.Unit);
+                commandHeader.Append(",AccumulatedCommandFractionOfMax__").Append(column.HeaderKey);
+            }
+            commandHeader.Append(Environment.NewLine);
+            File.WriteAllText(jointCommandProfilesCsvPath, commandHeader.ToString(), Encoding.UTF8);
+
+            StringBuilder swivelHeader = new StringBuilder();
+            swivelHeader.Append(
+                "RunLabel,Episode,SampleIndex,TimeSeconds,RelativeTimeSeconds,EpisodeReachedTarget," +
+                "HasReachedTargetAtSample,PhaseCoordinateValid,NormalizedEpisodePhase,SwivelValid,InvalidReason," +
+                "SwivelAngleDeg,SwivelUnwrappedAngleDeg,ShoulderWristDistanceM," +
+                "ElbowProjectionMagnitudeM,ReferenceProjectionMagnitude");
+            swivelHeader.Append(Environment.NewLine);
+            File.WriteAllText(swivelProfilesCsvPath, swivelHeader.ToString(), Encoding.UTF8);
 
             Debug.Log("[NicoEvaluation] Per-episode CSV: " + episodesCsvPath);
+            Debug.Log("[NicoEvaluation] Per-decision joint-command profile CSV: " + jointCommandProfilesCsvPath);
+            Debug.Log("[NicoEvaluation] Physics-frequency SEW swivel profile CSV: " + swivelProfilesCsvPath);
             Debug.Log("[NicoEvaluation] Summary CSV (written after final episode): " + summaryCsvPath);
             Debug.Log("[NicoEvaluation] Results are saved in the Unity project folder: NicoEvaluationResults.");
         }
@@ -94,7 +197,47 @@ public sealed class FixedEvaluationCsvLogger
             Debug.LogError("[NicoEvaluation] Could not create evaluation CSV files: " + exception);
             episodesCsvPath = null;
             summaryCsvPath = null;
+            jointCommandProfilesCsvPath = null;
+            swivelProfilesCsvPath = null;
         }
+    }
+
+    /// <summary>Clear the in-memory accumulated-command samples at episode start.</summary>
+    public void BeginJointCommandProfileEpisode()
+    {
+        currentJointCommandSamples.Clear();
+    }
+
+    /// <summary>
+    /// Capture the accumulated action-command state for every tracked joint at one
+    /// Agent decision. Continuation values are derived using the same coupling ratio
+    /// as JointController; fixed joints are represented by zero.
+    /// </summary>
+    public void RecordJointCommandSample(
+        int decisionStep,
+        bool hasReachedTargetAtSample,
+        int postReachDecision,
+        JointController controller,
+        float effectiveMaxAccumulatedChange)
+    {
+        if (completed || controller == null || string.IsNullOrEmpty(jointCommandProfilesCsvPath))
+            return;
+
+        float[] commands = new float[jointMovementColumns.Count];
+        for (int i = 0; i < jointMovementColumns.Count; i++)
+        {
+            ArticulationBody joint = jointMovementColumns[i].Joint;
+            commands[i] = joint != null ? controller.GetAccumulatedCommandForJoint(joint) : 0f;
+        }
+
+        currentJointCommandSamples.Add(new JointCommandSample
+        {
+            DecisionStep = Mathf.Max(0, decisionStep),
+            HasReachedTargetAtSample = hasReachedTargetAtSample,
+            PostReachDecision = Mathf.Max(0, postReachDecision),
+            Commands = commands,
+            EffectiveMaxAccumulatedChange = Mathf.Max(0f, effectiveMaxAccumulatedChange)
+        });
     }
 
     public void WriteEpisode(
@@ -113,10 +256,19 @@ public sealed class FixedEvaluationCsvLogger
         int requiredHoldDecisions,
         float reachDistance,
         int postReachDecisions,
-        int maxReachDecisions)
+        int maxReachDecisions,
+        float effectiveActionChangeMagnitude,
+        float effectiveMaxAccumulatedChange,
+        IList<JointMovementMetric> jointMovementMetrics,
+        SwivelAngleMetrics swivelMetrics,
+        IList<SwivelAngleSample> swivelSamples)
     {
         if (completed)
             return;
+
+        WriteJointCommandProfileEpisode(
+            episodeNumber, smoothness.ReachedTarget, postReachDecisions);
+        WriteSwivelProfileEpisode(episodeNumber, swivelMetrics, swivelSamples);
 
         stableHoldSuccess.Add(stableHold.Success ? 1.0 : 0.0);
         reachEvent.Add(smoothness.ReachedTarget ? 1.0 : 0.0);
@@ -161,10 +313,27 @@ public sealed class FixedEvaluationCsvLogger
         if (smoothness.MinimumJerkSpeedProfileCorrelationValid)
             minimumJerkSpeedProfileCorrelation.Add(smoothness.MinimumJerkSpeedProfileCorrelation);
 
+        if (swivelMetrics != null)
+        {
+            if (swivelMetrics.StartAngleValid)
+                swivelStartAngle.Add(swivelMetrics.StartAngleDegrees);
+            if (swivelMetrics.ReachAngleValid)
+                swivelReachAngle.Add(swivelMetrics.ReachAngleDegrees);
+            if (swivelMetrics.EndAngleValid)
+                swivelEndAngle.Add(swivelMetrics.EndAngleDegrees);
+            if (SwivelAngleEvaluator.IsFinite(swivelMetrics.RangeDegrees))
+                swivelRange.Add(swivelMetrics.RangeDegrees);
+            if (SwivelAngleEvaluator.IsFinite(swivelMetrics.TotalAngularTravelDegrees))
+                swivelTotalAngularTravel.Add(swivelMetrics.TotalAngularTravelDegrees);
+            int totalSwivelSamples = swivelMetrics.ValidSampleCount + swivelMetrics.InvalidSampleCount;
+            if (totalSwivelSamples > 0)
+                swivelValidSampleFraction.Add(swivelMetrics.ValidSampleCount / (double)totalSwivelSamples);
+        }
+
         if (string.IsNullOrEmpty(episodesCsvPath))
             return;
 
-        string[] fields =
+        List<string> fields = new List<string>
         {
             Csv(runLabel),
             I(episodeNumber),
@@ -214,6 +383,49 @@ public sealed class FixedEvaluationCsvLogger
             smoothness.SpeedProfileShapeValid ? Csv(SerializeSpeedProfile(smoothness.NormalizedSpeedProfile)) : string.Empty
         };
 
+        fields.Add(F(effectiveActionChangeMagnitude));
+        fields.Add(F(effectiveMaxAccumulatedChange));
+
+        fields.Add(B(swivelMetrics != null && swivelMetrics.ConfigurationValid));
+        fields.Add(B(swivelMetrics != null && swivelMetrics.StartAngleValid));
+        fields.Add(swivelMetrics != null && swivelMetrics.StartAngleValid ? F(swivelMetrics.StartAngleDegrees) : string.Empty);
+        fields.Add(B(swivelMetrics != null && swivelMetrics.ReachAngleValid));
+        fields.Add(swivelMetrics != null && swivelMetrics.ReachAngleValid ? F(swivelMetrics.ReachAngleDegrees) : string.Empty);
+        fields.Add(B(swivelMetrics != null && swivelMetrics.EndAngleValid));
+        fields.Add(swivelMetrics != null && swivelMetrics.EndAngleValid ? F(swivelMetrics.EndAngleDegrees) : string.Empty);
+        bool swivelRangeValid = swivelMetrics != null && SwivelAngleEvaluator.IsFinite(swivelMetrics.RangeDegrees);
+        fields.Add(B(swivelRangeValid));
+        fields.Add(swivelRangeValid ? F(swivelMetrics.RangeDegrees) : string.Empty);
+        bool swivelTravelValid = swivelMetrics != null && SwivelAngleEvaluator.IsFinite(swivelMetrics.TotalAngularTravelDegrees);
+        fields.Add(B(swivelTravelValid));
+        fields.Add(swivelTravelValid ? F(swivelMetrics.TotalAngularTravelDegrees) : string.Empty);
+        fields.Add(swivelMetrics != null ? I(swivelMetrics.ValidSampleCount) : "0");
+        fields.Add(swivelMetrics != null ? I(swivelMetrics.InvalidSampleCount) : "0");
+        int swivelSampleTotal = swivelMetrics != null ? swivelMetrics.ValidSampleCount + swivelMetrics.InvalidSampleCount : 0;
+        fields.Add(swivelSampleTotal > 0 && swivelMetrics != null
+            ? F(swivelMetrics.ValidSampleCount / (float)swivelSampleTotal)
+            : string.Empty);
+
+        for (int i = 0; i < jointMovementColumns.Count; i++)
+        {
+            JointMovementMetric metric = jointMovementMetrics != null && i < jointMovementMetrics.Count
+                ? jointMovementMetrics[i]
+                : null;
+            bool valid = metric != null && metric.Valid;
+            fields.Add(B(valid));
+            fields.Add(valid ? F(metric.TotalAbsoluteMovementAsJointRangeFraction) : string.Empty);
+            fields.Add(valid ? F(metric.TotalAbsoluteMovement) : string.Empty);
+            fields.Add(B(metric != null && metric.PostReachValid));
+            fields.Add(metric != null && metric.PostReachValid
+                ? F(metric.PostReachTravelAsJointRangeFraction)
+                : string.Empty);
+            fields.Add(metric != null && metric.PostReachValid
+                ? F(metric.PostReachTotalAbsoluteMovement)
+                : string.Empty);
+            fields.Add(valid ? F(metric.NetDisplacement) : string.Empty);
+            fields.Add(valid ? F(metric.RangeOfMotion) : string.Empty);
+        }
+
         try
         {
             File.AppendAllText(episodesCsvPath, string.Join(",", fields) + Environment.NewLine, Encoding.UTF8);
@@ -221,6 +433,183 @@ public sealed class FixedEvaluationCsvLogger
         catch (Exception exception)
         {
             Debug.LogError("[NicoEvaluation] Failed to append episode CSV row: " + exception.Message);
+        }
+    }
+
+    private void WriteSwivelProfileEpisode(
+        int episodeNumber,
+        SwivelAngleMetrics metrics,
+        IList<SwivelAngleSample> episodeSamples)
+    {
+        if (string.IsNullOrEmpty(swivelProfilesCsvPath) || episodeSamples == null || episodeSamples.Count == 0)
+            return;
+
+        bool phaseValid = metrics != null && metrics.ConfigurationValid &&
+            metrics.ReachedTarget && metrics.HasStartTime && metrics.HasReachTime && metrics.HasEndTime &&
+            metrics.ReachTimeSeconds > metrics.StartTimeSeconds;
+        float stabilizationDuration = phaseValid
+            ? Mathf.Max(0f, metrics.EndTimeSeconds - metrics.ReachTimeSeconds)
+            : 0f;
+
+        try
+        {
+            StringBuilder builder = new StringBuilder();
+            for (int i = 0; i < episodeSamples.Count; i++)
+            {
+                SwivelAngleSample sample = episodeSamples[i];
+                float relativeTime = metrics != null && metrics.HasStartTime
+                    ? sample.TimeSeconds - metrics.StartTimeSeconds
+                    : float.NaN;
+                bool samplePhaseValid = phaseValid;
+                float normalizedPhase = float.NaN;
+                bool isReachSample = false;
+
+                if (samplePhaseValid)
+                {
+                    isReachSample = Mathf.Abs(sample.TimeSeconds - metrics.ReachTimeSeconds) <= 0.00001f;
+                    if (sample.TimeSeconds <= metrics.ReachTimeSeconds)
+                    {
+                        normalizedPhase = (sample.TimeSeconds - metrics.StartTimeSeconds) /
+                            (metrics.ReachTimeSeconds - metrics.StartTimeSeconds);
+                    }
+                    else if (stabilizationDuration > 0.000001f)
+                    {
+                        normalizedPhase = 1f +
+                            (sample.TimeSeconds - metrics.ReachTimeSeconds) / stabilizationDuration;
+                    }
+                    else
+                    {
+                        normalizedPhase = 1f;
+                    }
+
+                    normalizedPhase = Mathf.Clamp(normalizedPhase, 0f, 2f);
+                }
+
+                List<string> fields = new List<string>
+                {
+                    Csv(runLabel),
+                    I(episodeNumber),
+                    I(i),
+                    F(sample.TimeSeconds),
+                    IsFinite(relativeTime) ? F(relativeTime) : string.Empty,
+                    B(metrics != null && metrics.ReachedTarget),
+                    B(isReachSample),
+                    B(samplePhaseValid),
+                    samplePhaseValid ? F(normalizedPhase) : string.Empty,
+                    B(sample.Valid),
+                    Csv(sample.InvalidReason),
+                    sample.Valid ? F(sample.AngleDegrees) : string.Empty,
+                    sample.Valid ? F(sample.UnwrappedAngleDegrees) : string.Empty,
+                    IsFinite(sample.ShoulderWristDistanceMeters) ? F(sample.ShoulderWristDistanceMeters) : string.Empty,
+                    IsFinite(sample.ElbowProjectionMagnitudeMeters) ? F(sample.ElbowProjectionMagnitudeMeters) : string.Empty,
+                    IsFinite(sample.ReferenceProjectionMagnitude) ? F(sample.ReferenceProjectionMagnitude) : string.Empty
+                };
+                builder.Append(string.Join(",", fields)).Append(Environment.NewLine);
+            }
+
+            File.AppendAllText(swivelProfilesCsvPath, builder.ToString(), Encoding.UTF8);
+        }
+        catch (Exception exception)
+        {
+            Debug.LogError("[NicoEvaluation] Failed to append SEW swivel profile CSV rows: " + exception.Message);
+        }
+    }
+
+    private static bool IsFinite(float value)
+    {
+        return !float.IsNaN(value) && !float.IsInfinity(value);
+    }
+
+    private void WriteJointCommandProfileEpisode(
+        int episodeNumber,
+        bool episodeReachedTarget,
+        int configuredPostReachSteps)
+    {
+        if (string.IsNullOrEmpty(jointCommandProfilesCsvPath) || currentJointCommandSamples.Count == 0)
+            return;
+
+        int reachDecisionStep = -1;
+        if (episodeReachedTarget)
+        {
+            for (int i = 0; i < currentJointCommandSamples.Count; i++)
+            {
+                if (currentJointCommandSamples[i].HasReachedTargetAtSample)
+                {
+                    reachDecisionStep = currentJointCommandSamples[i].DecisionStep;
+                    break;
+                }
+            }
+        }
+
+        if (episodeReachedTarget && reachDecisionStep <= 0)
+        {
+            Debug.LogWarning(
+                $"[NicoEvaluation] Episode {episodeNumber} reached according to smoothness metrics, " +
+                "but no valid first-reach decision was recorded in the joint-command profile.");
+        }
+
+        try
+        {
+            StringBuilder builder = new StringBuilder();
+            foreach (JointCommandSample sample in currentJointCommandSamples)
+            {
+                bool phaseValid = episodeReachedTarget && reachDecisionStep > 0;
+                double normalizedPhase = double.NaN;
+                if (phaseValid)
+                {
+                    if (sample.DecisionStep <= reachDecisionStep)
+                    {
+                        normalizedPhase = sample.DecisionStep / (double)reachDecisionStep;
+                    }
+                    else if (configuredPostReachSteps > 0)
+                    {
+                        normalizedPhase = 1.0 +
+                            Mathf.Clamp(sample.PostReachDecision / (float)configuredPostReachSteps, 0f, 1f);
+                    }
+                    else
+                    {
+                        normalizedPhase = 1.0;
+                    }
+                }
+
+                List<string> fields = new List<string>
+                {
+                    Csv(runLabel),
+                    I(episodeNumber),
+                    I(sample.DecisionStep),
+                    B(episodeReachedTarget),
+                    B(sample.HasReachedTargetAtSample),
+                    I(sample.PostReachDecision),
+                    B(phaseValid),
+                    phaseValid ? D(normalizedPhase) : string.Empty,
+                    F(sample.EffectiveMaxAccumulatedChange)
+                };
+
+                for (int jointIndex = 0; jointIndex < jointMovementColumns.Count; jointIndex++)
+                {
+                    float command = sample.Commands != null && jointIndex < sample.Commands.Length
+                        ? sample.Commands[jointIndex]
+                        : 0f;
+                    float normalizedCommand = sample.EffectiveMaxAccumulatedChange > 0.000001f
+                        ? command / sample.EffectiveMaxAccumulatedChange
+                        : 0f;
+                    fields.Add(F(command));
+                    fields.Add(F(normalizedCommand));
+                }
+
+                builder.Append(string.Join(",", fields)).Append(Environment.NewLine);
+            }
+
+            File.AppendAllText(jointCommandProfilesCsvPath, builder.ToString(), Encoding.UTF8);
+        }
+        catch (Exception exception)
+        {
+            Debug.LogError(
+                "[NicoEvaluation] Failed to append joint-command profile CSV rows: " + exception.Message);
+        }
+        finally
+        {
+            currentJointCommandSamples.Clear();
         }
     }
 
@@ -269,6 +658,12 @@ public sealed class FixedEvaluationCsvLogger
             AppendSummary(builder, "MinimumJerkSpeedProfile_RMSE", minimumJerkSpeedProfileRmse);
             AppendSummary(builder, "MinimumJerkSpeedProfile_CorrelationValidRate", minimumJerkSpeedProfileCorrelationValid);
             AppendSummary(builder, "MinimumJerkSpeedProfile_Correlation", minimumJerkSpeedProfileCorrelation);
+            AppendSummary(builder, "SEW_SwivelStartAngle_Deg", swivelStartAngle);
+            AppendSummary(builder, "SEW_SwivelAngleAtReach_Deg", swivelReachAngle);
+            AppendSummary(builder, "SEW_SwivelEndAngle_Deg", swivelEndAngle);
+            AppendSummary(builder, "SEW_SwivelRange_Deg", swivelRange);
+            AppendSummary(builder, "SEW_SwivelTotalAngularTravel_Deg", swivelTotalAngularTravel);
+            AppendSummary(builder, "SEW_SwivelValidSampleFraction", swivelValidSampleFraction);
 
             File.WriteAllText(summaryCsvPath, builder.ToString(), Encoding.UTF8);
             Debug.Log("[NicoEvaluation] Evaluation summary written: " + summaryCsvPath);
@@ -334,6 +729,22 @@ public sealed class FixedEvaluationCsvLogger
         for (int i = 0; i < profile.Length; i++)
             values[i] = F(profile[i]);
         return string.Join(";", values);
+    }
+
+    private static string SanitizeColumnName(string value)
+    {
+        if (string.IsNullOrEmpty(value))
+            return "unnamed_joint";
+
+        StringBuilder result = new StringBuilder(value.Length);
+        foreach (char character in value)
+        {
+            if (char.IsLetterOrDigit(character) || character == '_')
+                result.Append(character);
+            else
+                result.Append('_');
+        }
+        return result.ToString();
     }
 
     private static string SanitizeFileName(string value)

@@ -387,11 +387,21 @@ public sealed class ReachingSmoothnessEvaluator
             peakToMeanSpeedRatioValid = IsFinite(peakToMeanSpeedRatio);
         }
 
-        // 3. Speed-profile shape: resample v(t)/v_peak to 101 normalized-time samples
-        // and compare it with the normalized minimum-jerk reference speed profile.
-        // x(u)=10u^3-15u^4+6u^5 => v(u) normalized to its peak = 16u^2(1-u)^2.
+        // 3. Speed-profile shape: the exported 101-point curve is explicitly
+        // aligned to the complete reaching interval: first physics-synchronized
+        // episode-start sample (u=0) through the first reachDistance event (u=1).
+        // It must not use the movement-onset-cropped segment above, otherwise the
+        // first part of the episode is shifted out of the plot. Stabilization is
+        // excluded because StopSampling is called immediately at first reach.
+        // The robot reset sets joint velocities to zero, so anchor the initial
+        // synchronized sample at zero speed; the final sample retains its actual
+        // estimated speed at first target entry (it is not forced to zero).
+        float[] episodeStartToReachSpeeds = (float[])speeds.Clone();
+        if (episodeStartToReachSpeeds.Length > 0)
+            episodeStartToReachSpeeds[0] = 0f;
+
         bool speedProfileShapeValid = TryCalculateMinimumJerkSpeedProfileError(
-            segmentSpeeds,
+            episodeStartToReachSpeeds,
             out float[] normalizedSpeedProfile,
             out float minimumJerkProfileRmse,
             out float minimumJerkProfileCorrelation,
@@ -887,6 +897,7 @@ public struct ReachingSmoothnessMetrics
     public float MinimumJerkSpeedProfileRmse { get; }
     public float MinimumJerkSpeedProfileCorrelation { get; }
     public bool MinimumJerkSpeedProfileCorrelationValid { get; }
+    /// <summary>101 samples from episode start (0) to first reach event (1), normalized by peak speed.</summary>
     public float[] NormalizedSpeedProfile { get; }
 
     public static ReachingSmoothnessMetrics Empty => new ReachingSmoothnessMetrics(

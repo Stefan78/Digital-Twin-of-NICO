@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.IO;
 using UnityEngine;
 using Unity.MLAgents;
 using Unity.MLAgents.Actuators;
@@ -41,6 +42,13 @@ public class NicoAgentReach2 : Agent
 
     [Tooltip("Right-hand actuated joints. This list order defines the order of NN actions after fixed joints are removed. If auto-detection is enabled, this list is rebuilt at initialization.")]
     [SerializeField] private List<ArticulationBody> rightHandJoints = new List<ArticulationBody>();
+
+    [Header("Initial Joint Pose File")]
+    [Tooltip("When enabled, load initial joint drive targets from a JSON file in Assets/StreamingAssets. Entries match exact ArticulationBody GameObject names; unspecified joints keep their current Inspector/scene defaults.")]
+    [SerializeField] private bool loadInitialJointPoseFromFile = false;
+
+    [Tooltip("File name inside Assets/StreamingAssets. Example: NicoInitialJointPose.json. Revolute target values are degrees; prismatic values are meters.")]
+    [SerializeField] private string initialJointPoseFileName = "NicoInitialJointPose.json";
 
     [Header("Per-Joint Fixed / NN Configuration")]
     [Tooltip("Add one entry for each joint you want to configure. Enable Is Fixed for any number of joints and enter its target angle. Joints not marked fixed remain NN-controlled. A configured joint must also be present in Right Hand Joints.")]
@@ -127,6 +135,13 @@ public class NicoAgentReach2 : Agent
     [SerializeField] private float reachBonus = 1f;
     [SerializeField] private float smoothnessWeight = 0.01f;
     [SerializeField] private float movementWeight = 0.005f;
+
+    [Header("Physical Joint-Motion Penalty")]
+    [Tooltip("Penalty on measured physical movement of NN-controlled joints, normalized by each joint's full drive range. This is different from Movement Weight, which penalizes the accumulated controller command. A starting value around 0.5 is a tuning point, not a universal optimum.")]
+    [SerializeField, Min(0f)] private float jointMotionPenaltyWeight = 0.5f;
+
+    [Tooltip("When enabled, the physical joint-motion penalty is active only after the hand first reaches the target. This reduces post-reach joint drift without discouraging the necessary reaching motion.")]
+    [SerializeField] private bool applyJointMotionPenaltyOnlyAfterReach = true;
 
     // ---------------------------------------------------------------------
     // ACTION SETTINGS
@@ -229,6 +244,8 @@ public class NicoAgentReach2 : Agent
     private CurriculumManager curriculumManager;
     private StableHoldEvaluator stableHoldEvaluator;
     private ReachingSmoothnessEvaluator reachingSmoothnessEvaluator;
+    private JointMovementEvaluator jointMovementEvaluator;
+    private SwivelAngleEvaluator swivelAngleEvaluator;
 
     private int episodeSteps;
     private bool hasReachedTarget;
@@ -406,6 +423,8 @@ public class NicoAgentReach2 : Agent
             return;
         }
 
+        LoadInitialJointPoseFileIfEnabled();
+
         stableHoldEvaluator = new StableHoldEvaluator(
             rightHandEffector,
             target,
@@ -420,10 +439,22 @@ public class NicoAgentReach2 : Agent
             sparcMaxCutoffFrequencyHz,
             sparcAmplitudeThreshold);
 
+        jointMovementEvaluator = new JointMovementEvaluator();
+
         fixedEvaluationEpisodesCompleted = 0;
         fixedEvaluationRunComplete = false;
         if (enableFixedEvaluationMode)
         {
+            swivelAngleEvaluator = new SwivelAngleEvaluator();
+            if (swivelAngleEvaluator.Initialize(transform, out string swivelDiagnostic))
+            {
+                Debug.Log("[NicoEvaluation] " + swivelDiagnostic);
+            }
+            else
+            {
+                Debug.LogWarning("[NicoEvaluation] " + swivelDiagnostic);
+            }
+
             fixedEvaluationRegionFraction = new Vector3(
                 Mathf.Clamp01(fixedEvaluationRegionFraction.x),
                 Mathf.Clamp01(fixedEvaluationRegionFraction.y),
@@ -439,7 +470,8 @@ public class NicoAgentReach2 : Agent
                 fixedEvaluationCsvLogger = new FixedEvaluationCsvLogger(
                     fixedEvaluationRunLabel,
                     fixedEvaluationSeed,
-                    Mathf.Max(1, fixedEvaluationEpisodeCount));
+                    Mathf.Max(1, fixedEvaluationEpisodeCount),
+                    jointController.AllTrackedJoints);
             }
 
             Debug.Log(
@@ -453,6 +485,76 @@ public class NicoAgentReach2 : Agent
         LogSpawnVolumeConfiguration();
     }
 
+    private void LoadInitialJointPoseFileIfEnabled()
+    {
+        if (!loadInitialJointPoseFromFile)
+            return;
+
+        string configuredName = string.IsNullOrWhiteSpace(initialJointPoseFileName)
+            ? "NicoInitialJointPose.json"
+            : initialJointPoseFileName.Trim();
+        string fullPath;
+        try
+        {
+            if (Path.IsPathRooted(configuredName))
+            {
+                Debug.LogError("[NicoInitialPose] Configure only a file name or relative path inside StreamingAssets, not an absolute path.");
+                return;
+            }
+
+            fullPath = Path.GetFullPath(Path.Combine(Application.streamingAssetsPath, configuredName));
+            string streamingAssetsRoot = Path.GetFullPath(Application.streamingAssetsPath)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            if (!fullPath.StartsWith(streamingAssetsRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                Debug.LogError("[NicoInitialPose] The configured pose file must remain inside Assets/StreamingAssets.");
+                return;
+            }
+        }
+        catch (Exception exception)
+        {
+            Debug.LogError("[NicoInitialPose] Invalid pose file path: " + exception.Message);
+            return;
+        }
+
+        if (!File.Exists(fullPath))
+        {
+            Debug.LogWarning(
+                "[NicoInitialPose] File not found: " + fullPath + ". Existing Inspector/scene initial joint targets will be used.");
+            return;
+        }
+
+        try
+        {
+            string json = File.ReadAllText(fullPath);
+            InitialJointPoseFileData poseData = JsonUtility.FromJson<InitialJointPoseFileData>(json);
+            if (poseData == null || poseData.joints == null)
+            {
+                Debug.LogError(
+                    "[NicoInitialPose] JSON could not be parsed or is missing the 'joints' array. " +
+                    "Existing Inspector/scene initial joint targets will be used.");
+                return;
+            }
+
+            jointController.ApplyInitialJointPoseOverrides(
+                poseData.joints, out int appliedCount, out string report);
+            Debug.Log(
+                "[NicoInitialPose] Loaded pose file '" + fullPath + "'. " + report);
+            if (appliedCount == 0 && poseData.joints.Count > 0)
+            {
+                Debug.LogWarning(
+                    "[NicoInitialPose] No JSON pose entries matched a valid tracked joint. " +
+                    "The Inspector/scene defaults remain active.");
+            }
+        }
+        catch (Exception exception)
+        {
+            Debug.LogError(
+                "[NicoInitialPose] Failed to load pose file '" + fullPath + "'. " +
+                "Existing Inspector/scene initial joint targets will be used. Details: " + exception.Message);
+        }
+    }
+
     private void FixedUpdate()
     {
         if (reachingSmoothnessEvaluator != null && rightHandEffector != null)
@@ -462,6 +564,17 @@ public class NicoAgentReach2 : Agent
                 Time.fixedTime,
                 Time.fixedDeltaTime);
         }
+
+        // The reward tracker samples every physics step so brief joint oscillations
+        // do not disappear between less frequent Agent decisions.
+        if (jointController != null)
+            jointController.SamplePhysicalJointMotionForReward();
+
+        if (enableFixedEvaluationMode && jointMovementEvaluator != null)
+            jointMovementEvaluator.SamplePhysicsStep();
+
+        if (enableFixedEvaluationMode && swivelAngleEvaluator != null)
+            swivelAngleEvaluator.SamplePhysicsStep(Time.fixedTime);
     }
 
     private static float SanitizeNonNegativeActionParameter(
@@ -582,6 +695,19 @@ public class NicoAgentReach2 : Agent
 
         // Reset configured fixed joints and NN-controlled joints to their episode poses.
         jointController.ResetEpisodeJoints();
+        jointController.ResetPhysicalMovementPenaltyBaseline();
+        if (enableFixedEvaluationMode)
+        {
+            jointMovementEvaluator.Begin(jointController.AllTrackedJoints);
+            if (swivelAngleEvaluator != null)
+                swivelAngleEvaluator.Begin();
+            if (fixedEvaluationCsvLogger != null)
+            {
+                fixedEvaluationCsvLogger.BeginJointCommandProfileEpisode();
+                fixedEvaluationCsvLogger.RecordJointCommandSample(
+                    0, false, 0, jointController, effectiveMaxAccumulatedChange);
+            }
+        }
 
         currentEvaluationTargetWorldPosition = target.transform.position;
         currentEvaluationInitialDistance = Vector3.Distance(
@@ -629,6 +755,16 @@ public class NicoAgentReach2 : Agent
     public override void OnActionReceived(ActionBuffers actions)
     {
         episodeSteps++;
+
+        // Measure the physical motion achieved since the previous Agent decision.
+        // This is distinct from CurrentJointChanges, which is an internal command
+        // state rather than a measurement of the robot's actual joint movement.
+        float normalizedPhysicalJointMovement =
+            jointController.ConsumeNormalizedPhysicalMovementSinceLastDecision();
+        float physicalJointMotionPenalty =
+            (!applyJointMotionPenaltyOnlyAfterReach || hasReachedTarget)
+                ? -jointMotionPenaltyWeight * normalizedPhysicalJointMovement
+                : 0f;
 
         int availableActions = actions.ContinuousActions.Length;
         if (availableActions != jointController.NNControlledJoints.Count && !actionSizeWarningIssued)
@@ -702,6 +838,9 @@ public class NicoAgentReach2 : Agent
                     Time.fixedTime);
                 hasReachedTarget = true;
                 postReachStepsElapsed = 0;
+                jointMovementEvaluator.BeginPostReachPhase();
+                if (swivelAngleEvaluator != null)
+                    swivelAngleEvaluator.MarkReached(Time.fixedTime);
                 successReward = reachBonus;
 
                 Debug.Log(
@@ -718,9 +857,22 @@ public class NicoAgentReach2 : Agent
         // Reward calculation is unchanged by the evaluation modules.
         AddReward(
             progressReward + proximityPenalty + successReward +
-            smoothnessPenalty + movementPenalty);
+            smoothnessPenalty + movementPenalty + physicalJointMotionPenalty);
 
         previousDistance = distance;
+
+        // Record the incremental controller state after every Agent decision.
+        // The logger later maps the reaching segment to [0,1] and the post-reach
+        // stabilization segment to (1,2], with x=1 at the first reach event.
+        if (enableFixedEvaluationMode && fixedEvaluationCsvLogger != null)
+        {
+            fixedEvaluationCsvLogger.RecordJointCommandSample(
+                episodeSteps,
+                hasReachedTarget,
+                postReachStepsElapsed,
+                jointController,
+                effectiveMaxAccumulatedChange);
+        }
 
         if (hasReachedTarget)
         {
@@ -786,6 +938,21 @@ public class NicoAgentReach2 : Agent
 
         ReachingSmoothnessMetrics smoothnessMetrics = reachingSmoothnessEvaluator.CalculateMetrics();
         StableHoldMetrics stableHoldMetrics = stableHoldEvaluator.GetMetrics();
+        List<JointMovementMetric> jointMovementMetrics = null;
+        SwivelAngleMetrics swivelMetrics = null;
+        List<SwivelAngleSample> swivelSamples = null;
+        if (enableFixedEvaluationMode)
+        {
+            jointMovementEvaluator.StopSampling();
+            jointMovementMetrics = jointMovementEvaluator.GetMetrics();
+
+            if (swivelAngleEvaluator != null)
+            {
+                swivelAngleEvaluator.StopSampling(Time.fixedTime);
+                swivelMetrics = swivelAngleEvaluator.GetMetrics();
+                swivelSamples = swivelAngleEvaluator.GetSamples();
+            }
+        }
         EvaluationMetricsReporter.ReportEpisode(stableHoldMetrics, smoothnessMetrics);
 
         if (enableFixedEvaluationMode)
@@ -809,7 +976,12 @@ public class NicoAgentReach2 : Agent
                     evaluationHoldSteps,
                     reachDistance,
                     postReachSteps,
-                    maxEpisodeSteps);
+                    maxEpisodeSteps,
+                    effectiveActionChangeMagnitude,
+                    effectiveMaxAccumulatedChange,
+                    jointMovementMetrics,
+                    swivelMetrics,
+                    swivelSamples);
             }
 
             fixedEvaluationEpisodesCompleted++;
@@ -831,7 +1003,7 @@ public class NicoAgentReach2 : Agent
 
                 Debug.Log(
                     "[NicoEvaluation] Fixed evaluation completed. The Agent and its DecisionRequester are now disabled. " +
-                    "See the CSV paths reported above for per-episode results and distribution summaries.");
+                    "See the episode, joint-command-profile, swivel-profile, and summary CSV paths reported above.");
                 DecisionRequester decisionRequester = GetComponent<DecisionRequester>();
                 if (decisionRequester != null)
                     decisionRequester.enabled = false;

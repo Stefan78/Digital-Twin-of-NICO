@@ -8,7 +8,9 @@ public static class EvaluationMetricsReporter
 {
     public static void ReportEpisode(
         StableHoldMetrics stableHold,
-        ReachingSmoothnessMetrics smoothness)
+        ReachingSmoothnessMetrics smoothness,
+        bool terminalProximityAtEpisodeEnd,
+        float averagePhysicsSamplesPerAgentDecision)
     {
         StatsRecorder recorder = Academy.Instance.StatsRecorder;
 
@@ -96,6 +98,26 @@ public static class EvaluationMetricsReporter
         }
 
         recorder.Add(
+            "SpeedProfile/GaussianSimilarityValid",
+            smoothness.GaussianSpeedProfileSimilarityValid ? 1f : 0f,
+            StatAggregationMethod.Average);
+        if (smoothness.GaussianSpeedProfileSimilarityValid)
+        {
+            recorder.Add(
+                "SpeedProfile/GaussianSimilarity_0to1",
+                smoothness.GaussianSpeedProfileSimilarity01,
+                StatAggregationMethod.Average);
+            recorder.Add(
+                "SpeedProfile/GaussianFitCenterNormalizedTime",
+                smoothness.GaussianFitCenterNormalizedTime,
+                StatAggregationMethod.Average);
+            recorder.Add(
+                "SpeedProfile/GaussianFitSigmaNormalizedTime",
+                smoothness.GaussianFitSigmaNormalizedTime,
+                StatAggregationMethod.Average);
+        }
+
+        recorder.Add(
             "SpeedProfile/MinimumJerkReferenceCorrelationValid",
             smoothness.MinimumJerkSpeedProfileCorrelationValid ? 1f : 0f,
             StatAggregationMethod.Average);
@@ -125,22 +147,55 @@ public static class EvaluationMetricsReporter
 
         // One 0/1 value per episode; Average produces the stable-hold success rate.
         recorder.Add(
+            "Evaluation/FirstReachEventRate",
+            smoothness.ReachedTarget ? 1f : 0f,
+            StatAggregationMethod.Average);
+        recorder.Add(
+            "Evaluation/TerminalProximityAtEpisodeEndRate",
+            terminalProximityAtEpisodeEnd ? 1f : 0f,
+            StatAggregationMethod.Average);
+        recorder.Add(
             "Evaluation/StableHoldSuccessRate",
             stableHold.Success ? 1f : 0f,
             StatAggregationMethod.Average);
-
-        // Preserve the requested failure sentinel (1) for the combined settling-time curve.
         recorder.Add(
-            "Evaluation/SettlingTimeSteps",
-            stableHold.Success ? stableHold.SettlingTimeSteps : 1f,
+            "Evaluation/StableHoldVelocityConditionEnabled",
+            stableHold.VelocityConditionEnabled ? 1f : 0f,
             StatAggregationMethod.Average);
+        recorder.Add(
+            "Evaluation/StableHoldAccelerationConditionEnabled",
+            stableHold.AccelerationConditionEnabled ? 1f : 0f,
+            StatAggregationMethod.Average);
+        recorder.Add("Evaluation/StableHoldPositionToleranceM",
+            stableHold.PositionToleranceMeters, StatAggregationMethod.Average);
+        recorder.Add("Evaluation/StableHoldVelocityToleranceMPerS",
+            stableHold.VelocityToleranceMetersPerSecond, StatAggregationMethod.Average);
+        recorder.Add("Evaluation/StableHoldAccelerationToleranceMPerS2",
+            stableHold.AccelerationToleranceMetersPerSecondSquared, StatAggregationMethod.Average);
+        recorder.Add("Evaluation/StableHoldRequiredPhysicsSteps",
+            stableHold.RequiredPhysicsSteps, StatAggregationMethod.Average);
 
-        // Companion statistic: average settling time across successful episodes only.
         if (stableHold.Success)
         {
             recorder.Add(
-                "Evaluation/SettlingTimeSuccessfulEpisodes",
-                stableHold.SettlingTimeSteps,
+                "Evaluation/StableHoldCompletionPhysicsStep",
+                stableHold.CompletionPhysicsStep,
+                StatAggregationMethod.Average);
+            if (!float.IsNaN(stableHold.SuccessfulSequenceMaximumSpeedMetersPerSecond) &&
+                !float.IsInfinity(stableHold.SuccessfulSequenceMaximumSpeedMetersPerSecond))
+                recorder.Add("Evaluation/StableSequenceMaximumRelativeSpeedMPerS",
+                    stableHold.SuccessfulSequenceMaximumSpeedMetersPerSecond, StatAggregationMethod.Average);
+            if (!float.IsNaN(stableHold.SuccessfulSequenceMaximumAccelerationMetersPerSecondSquared) &&
+                !float.IsInfinity(stableHold.SuccessfulSequenceMaximumAccelerationMetersPerSecondSquared))
+                recorder.Add("Evaluation/StableSequenceMaximumRelativeAccelerationMPerS2",
+                    stableHold.SuccessfulSequenceMaximumAccelerationMetersPerSecondSquared, StatAggregationMethod.Average);
+        }
+
+        if (averagePhysicsSamplesPerAgentDecision >= 0f &&
+            !float.IsNaN(averagePhysicsSamplesPerAgentDecision) &&
+            !float.IsInfinity(averagePhysicsSamplesPerAgentDecision))
+        {
+            recorder.Add("Timing/PhysicsSamplesPerAgentDecision", averagePhysicsSamplesPerAgentDecision,
                 StatAggregationMethod.Average);
         }
 
@@ -152,7 +207,7 @@ public static class EvaluationMetricsReporter
         if (stableHold.HoldDistanceStdDevValid)
         {
             recorder.Add(
-                "Evaluation/HoldDistanceStdDev",
+                "Evaluation/SuccessfulStableSequenceDistanceStdDev",
                 stableHold.HoldDistanceStdDev,
                 StatAggregationMethod.Average);
         }

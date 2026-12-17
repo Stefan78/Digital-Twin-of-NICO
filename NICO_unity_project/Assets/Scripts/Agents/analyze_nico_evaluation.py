@@ -18,6 +18,7 @@ Requires: pandas, numpy, matplotlib
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import re
 import sys
@@ -32,67 +33,74 @@ import pandas as pd
 
 
 NUMERIC_COLUMNS = [
-    "Episode",
-    "TargetSeed",
-    "TargetWorldX",
-    "TargetWorldY",
-    "TargetWorldZ",
-    "InitialTargetDistanceM",
-    "DecisionSteps",
-    "LegacyReachAndHoldSuccess",
-    "CumulativeReward",
-    "StableHoldSuccess",
-    "SettlingTimeSteps",
-    "HoldDistanceStdDevValid",
-    "HoldDistanceStdDevM",
-    "HoldDistanceSampleCount",
-    "ReachedReachDistance",
-    "JerkValid",
-    "CartesianDimensionlessSquaredJerk",
-    "SPARCValid",
-    "SPARC",
-    "ReachDurationSeconds",
-    "ReachAmplitudeMeters",
-    "RawTrajectorySamples",
-    "AnalysisSamples",
-    "PhysicsSamplingFrequencyHz",
-    "FixedDeltaTime",
-    "TimeScale",
-    "PathLengthRatioValid",
-    "PathLengthRatio",
-    "ActualPathLengthMeters",
-    "StraightLineDistanceMeters",
-    "PeakToMeanSpeedRatioValid",
-    "PeakToMeanSpeedRatio",
-    "PeakSpeedMetersPerSecond",
-    "MeanSpeedMetersPerSecond",
-    "SpeedProfileShapeValid",
-    "MinimumJerkSpeedProfileRMSE",
-    "MinimumJerkSpeedProfileCorrelationValid",
-    "MinimumJerkSpeedProfileCorrelation",
-    "EffectiveActionChangeMagnitude",
-    "EffectiveMaxAccumulatedChange",
-    "SwivelConfigurationValid",
-    "SwivelStartAngleValid",
-    "SwivelStartAngleDeg",
-    "SwivelReachAngleValid",
-    "SwivelAngleAtReachDeg",
-    "SwivelEndAngleValid",
-    "SwivelEndAngleDeg",
-    "SwivelRangeValid",
-    "SwivelRangeDeg",
-    "SwivelTotalAngularTravelValid",
-    "SwivelTotalAngularTravelDeg",
-    "SwivelValidSampleCount",
-    "SwivelInvalidSampleCount",
-    "SwivelValidSampleFraction",
+    "Episode", "TargetSeed", "TargetWorldX", "TargetWorldY", "TargetWorldZ",
+    "InitialTargetDistanceM", "DecisionSteps", "TerminalProximityAtEpisodeEnd",
+    "CumulativeReward", "StableHoldSuccess", "StableHoldCompletionPhysicsStep",
+    "SuccessfulStableSequenceDistanceStdDevValid", "SuccessfulStableSequenceDistanceStdDevM",
+    "SuccessfulStableSequenceDistanceSampleCount", "StableHoldConsecutivePhysicsStepsAtEpisodeEnd",
+    "StableHoldVelocityConditionEnabled", "StableHoldAccelerationConditionEnabled",
+    "StableHoldMaxRelativeSpeedDuringSuccessMPerS",
+    "StableHoldMaxRelativeAccelerationDuringSuccessMPerS2",
+    "LastRelativeSpeedValid", "LastRelativeSpeedMPerS",
+    "LastRelativeAccelerationValid", "LastRelativeAccelerationMPerS2",
+    "ReachedReachDistance", "JerkValid", "CartesianDimensionlessSquaredJerk",
+    "SPARCValid", "SPARC", "ReachDurationSeconds", "ReachAmplitudeMeters",
+    "RawTrajectorySamples", "AnalysisSamples", "PhysicsSamplingFrequencyHz",
+    "FixedDeltaTime", "TimeScale", "PositionToleranceM", "VelocityToleranceMPerS",
+    "AccelerationToleranceMPerS2", "RequireVelocityCondition",
+    "RequireAccelerationCondition", "RequiredStableHoldPhysicsSteps", "ReachDistanceM",
+    "PostReachDecisions", "MaxReachDecisions", "PathLengthRatioValid",
+    "PathLengthRatio", "ActualPathLengthMeters", "StraightLineDistanceMeters",
+    "PeakToMeanSpeedRatioValid", "PeakToMeanSpeedRatio", "PeakSpeedMetersPerSecond",
+    "MeanSpeedMetersPerSecond", "SpeedProfileShapeValid", "MinimumJerkSpeedProfileRMSE",
+    "MinimumJerkSpeedProfileCorrelationValid", "MinimumJerkSpeedProfileCorrelation",
+    "GaussianSpeedProfileSimilarityValid", "GaussianSpeedProfileSimilarity01",
+    "GaussianFitCenterNormalizedTime", "GaussianFitSigmaNormalizedTime",
+    "GaussianSpeedProfileRMSE", "EffectiveActionChangeMagnitude",
+    "EffectiveMaxAccumulatedChange", "PhysicsSamplesPerAgentDecisionAverage",
+    "PhysicsSamplesPerAgentDecisionMinimum", "PhysicsSamplesPerAgentDecisionMaximum",
+    "SwivelConfigurationValid", "SwivelStartAngleValid", "SwivelStartAngleDeg",
+    "SwivelReachAngleValid", "SwivelAngleAtReachDeg", "SwivelEndAngleValid",
+    "SwivelEndAngleDeg", "SwivelMaxContiguousRangeValid",
+    "SwivelMaxContiguousRangeDeg", "SwivelRangeComplete",
+    "SwivelObservedAngularTravelValid", "SwivelObservedAngularTravelDeg",
+    "SwivelTravelComplete", "SwivelValidSampleCount", "SwivelInvalidSampleCount",
+    "SwivelAdjacentValidPairCount", "SwivelValidSampleFraction",
 ]
 
+COMPARISON_METADATA_REQUIRED_FIELDS = {
+    "unityVersion", "activeScene", "activeScenePath", "platform",
+    "agentRootTransform", "endEffectorTransform", "targetTransform",
+    "targetRigidbodyConfiguration", "spawnVolumeTransform", "spawnVolumeBoxCollider",
+    "targetObjectScale", "targetColliderGeometry", "initialPoseConfiguration",
+    "spawnBoundaryMarginLocal", "decisionRequesterSettings", "behaviorType",
+    "deterministicInference", "expectedContinuousActions", "expectedVectorObservations",
+    "jointConfiguration", "continuationChainConfiguration", "stableSuccessSettings",
+    "reachAndPostReachSettings", "rewardSettings", "controllerSettings",
+    "physicsSettings", "implementationVersion",
+}
+COMPARISON_NUMERIC_ARRAY_LENGTHS = {
+    "stableSuccessSettings": 6,
+    "reachAndPostReachSettings": 5,
+    "rewardSettings": 8,
+    "controllerSettings": 2,
+    "physicsSettings": 9,
+}
+
+
 METRICS = {
-    "Stable-hold success rate": ("StableHoldSuccess", None),
-    "Settling time (successful episodes only)": ("SettlingTimeSteps", "StableHoldSuccess"),
-    "Settling time (all episodes; failure sentinel = 1)": ("SettlingTimeSteps", None),
-    "Hold distance standard deviation (m)": ("HoldDistanceStdDevM", "HoldDistanceStdDevValid"),
+    "First-reach event rate": ("ReachedReachDistance", None),
+    "Terminal proximity at episode end rate": ("TerminalProximityAtEpisodeEnd", None),
+    "N-consecutive stable-hold success rate": ("StableHoldSuccess", None),
+    "Stable-hold completion physics step (successful episodes only)": (
+        "StableHoldCompletionPhysicsStep", "StableHoldSuccess"),
+    "Stable-condition distance standard deviation (m)": (
+        "SuccessfulStableSequenceDistanceStdDevM", "SuccessfulStableSequenceDistanceStdDevValid"),
+    "Maximum relative speed during successful stable sequence (m/s)": (
+        "StableHoldMaxRelativeSpeedDuringSuccessMPerS", "StableHoldSuccess"),
+    "Maximum relative acceleration during successful stable sequence (m/s²)": (
+        "StableHoldMaxRelativeAccelerationDuringSuccessMPerS2", "StableHoldSuccess"),
+    "Average physics samples per Agent decision": ("PhysicsSamplesPerAgentDecisionAverage", None),
     "Cartesian dimensionless squared jerk": ("CartesianDimensionlessSquaredJerk", "JerkValid"),
     "SPARC": ("SPARC", "SPARCValid"),
     "Initial target distance (m)": ("InitialTargetDistanceM", None),
@@ -106,7 +114,9 @@ METRICS = {
     "Mean speed (m/s)": ("MeanSpeedMetersPerSecond", "PeakToMeanSpeedRatioValid"),
     "Minimum-jerk speed-profile RMSE (lower is closer)": ("MinimumJerkSpeedProfileRMSE", "SpeedProfileShapeValid"),
     "Minimum-jerk speed-profile correlation (higher is closer)": ("MinimumJerkSpeedProfileCorrelation", "MinimumJerkSpeedProfileCorrelationValid"),
+    "Gaussian speed-profile similarity (0 to 1; higher is closer)": ("GaussianSpeedProfileSimilarity01", "GaussianSpeedProfileSimilarityValid"),
 }
+
 
 
 def parse_args() -> argparse.Namespace:
@@ -145,6 +155,12 @@ def collect_files(inputs: Iterable[str]) -> list[Path]:
     return unique
 
 
+def _metadata_file_for_episode_csv(episode_csv: Path) -> Path:
+    return episode_csv.with_name(
+        episode_csv.name.replace("NicoEvalEpisodes_", "NicoEvalMetadata_", 1).replace(".csv", ".json")
+    )
+
+
 def load_run(path: Path) -> pd.DataFrame:
     frame = pd.read_csv(path)
     if frame.empty:
@@ -158,17 +174,12 @@ def load_run(path: Path) -> pd.DataFrame:
         if column in frame.columns:
             frame[column] = pd.to_numeric(frame[column], errors="coerce")
 
-    # Joint columns are generated dynamically from the Unity joint names.
     for column in frame.columns:
         if column.startswith((
-            "JointMotionValid__",
-            "JointTravelFractionOfRange__",
-            "JointPostReachMotionValid__",
-            "JointPostReachTravelFractionOfRange__",
-            "JointPostReachTotalAbsTravel__",
-            "JointTotalAbsTravel__",
-            "JointNetDisplacement__",
-            "JointRangeOfMotion__",
+            "JointMotionValid__", "JointTravelFractionOfRange__",
+            "JointPostReachMotionValid__", "JointPostReachTravelFractionOfRange__",
+            "JointPostReachTotalAbsTravel__", "JointTotalAbsTravel__",
+            "JointNetDisplacement__", "JointRangeOfMotion__",
         )):
             frame[column] = pd.to_numeric(frame[column], errors="coerce")
 
@@ -176,25 +187,99 @@ def load_run(path: Path) -> pd.DataFrame:
     frame = frame.sort_values("Episode").reset_index(drop=True)
     frame["_source_file"] = path.name
     frame.attrs["source_path"] = path
+
+    metadata_path = _metadata_file_for_episode_csv(path)
+    metadata = None
+    if metadata_path.exists():
+        try:
+            with metadata_path.open("r", encoding="utf-8-sig") as handle:
+                metadata = json.load(handle)
+        except Exception as exc:
+            warnings.warn(f"Could not parse metadata sidecar {metadata_path.name}: {exc}")
+    else:
+        warnings.warn(
+            f"No metadata sidecar found for {path.name}. The data can be summarized, "
+            "but full protocol comparability cannot be certified."
+        )
+    frame.attrs["metadata"] = metadata
+    frame.attrs["metadata_path"] = metadata_path if metadata_path.exists() else None
     return frame
 
 
+def _validate_run_rows(frame: pd.DataFrame) -> bool:
+    source = str(frame["_source_file"].iloc[0])
+    ok = True
+    required = ["Episode", "TargetSeed", "TargetWorldX", "TargetWorldY", "TargetWorldZ"]
+    missing = [column for column in required if column not in frame.columns]
+    if missing:
+        warnings.warn(f"{source} lacks fields needed for integrity validation: {missing}")
+        return False
+
+    episode = pd.to_numeric(frame["Episode"], errors="coerce").to_numpy(dtype=float)
+    if not np.all(np.isfinite(episode)) or not np.all(episode == np.floor(episode)):
+        warnings.warn(f"{source} contains missing or non-integer episode identifiers.")
+        ok = False
+    elif len(np.unique(episode)) != len(episode):
+        warnings.warn(f"{source} contains duplicate episode identifiers.")
+        ok = False
+    elif not np.array_equal(np.sort(episode).astype(int), np.arange(1, len(episode) + 1)):
+        warnings.warn(f"{source} episode identifiers are not a complete 1..N sequence.")
+        ok = False
+
+    targets = frame[["TargetWorldX", "TargetWorldY", "TargetWorldZ"]].to_numpy(dtype=float)
+    if not np.all(np.isfinite(targets)):
+        warnings.warn(f"{source} contains missing/non-finite target coordinates.")
+        ok = False
+
+    seeds = pd.to_numeric(frame["TargetSeed"], errors="coerce").to_numpy(dtype=float)
+    if not np.all(np.isfinite(seeds)) or len(np.unique(seeds)) != 1:
+        warnings.warn(f"{source} has missing or inconsistent TargetSeed values.")
+        ok = False
+
+    metadata = frame.attrs.get("metadata")
+    if isinstance(metadata, dict):
+        expected = metadata.get("requestedEpisodes")
+        try:
+            if expected is not None and int(expected) != len(frame):
+                warnings.warn(f"{source} has {len(frame)} episode rows but metadata requests {expected}.")
+                ok = False
+        except (TypeError, ValueError, OverflowError):
+            warnings.warn(f"{source} has an invalid requestedEpisodes value in its metadata.")
+            ok = False
+        metadata_seed = metadata.get("targetSeed")
+        try:
+            if metadata_seed is not None and np.isfinite(seeds).all() and int(metadata_seed) != int(seeds[0]):
+                warnings.warn(f"{source} CSV TargetSeed does not match its metadata sidecar.")
+                ok = False
+        except (TypeError, ValueError, OverflowError):
+            warnings.warn(f"{source} has an invalid targetSeed value in its metadata.")
+            ok = False
+    return ok
+
+
 def check_target_sets(runs: list[pd.DataFrame]) -> bool:
-    """Return True if all runs appear to use the same ordered target set."""
+    """Check that runs contain identical, complete, ordered fixed target sets."""
+    if not runs:
+        return False
+    all_match = all(_validate_run_rows(frame) for frame in runs)
+    if not all_match:
+        return False
+
     reference = runs[0]
     target_columns = ["Episode", "TargetWorldX", "TargetWorldY", "TargetWorldZ"]
-    all_match = True
+    ref_metadata = reference.attrs.get("metadata") or {}
+    ref_region = ref_metadata.get("targetRegionFraction")
+    ref_seed = int(reference["TargetSeed"].iloc[0])
 
     for candidate in runs[1:]:
-        same_seed = (
-            reference["TargetSeed"].nunique() == 1
-            and candidate["TargetSeed"].nunique() == 1
-            and int(reference["TargetSeed"].iloc[0]) == int(candidate["TargetSeed"].iloc[0])
-        )
-        if not same_seed:
+        candidate_seed = int(candidate["TargetSeed"].iloc[0])
+        candidate_metadata = candidate.attrs.get("metadata") or {}
+        same_region = candidate_metadata.get("targetRegionFraction") == ref_region
+        same_seed = candidate_seed == ref_seed
+        if not same_seed or not same_region:
             warnings.warn(
-                f"Target seed differs between {reference['_source_file'].iloc[0]} "
-                f"and {candidate['_source_file'].iloc[0]}. Comparisons are not paired."
+                f"Target seed or target-region fraction differs between "
+                f"{reference['_source_file'].iloc[0]} and {candidate['_source_file'].iloc[0]}."
             )
             all_match = False
 
@@ -208,14 +293,227 @@ def check_target_sets(runs: list[pd.DataFrame]) -> bool:
 
         left = reference[target_columns].to_numpy(dtype=float)
         right = candidate[target_columns].to_numpy(dtype=float)
-        if not np.allclose(left, right, rtol=0.0, atol=1e-6, equal_nan=True):
+        if not np.allclose(left, right, rtol=0.0, atol=1e-6):
             warnings.warn(
-                f"The ordered target positions differ between "
-                f"{reference['_source_file'].iloc[0]} and {candidate['_source_file'].iloc[0]}. "
-                "Check spawn-volume geometry, seed, region fraction, boundary margin and scene transforms."
+                f"Ordered target positions differ between {reference['_source_file'].iloc[0]} "
+                f"and {candidate['_source_file'].iloc[0]}."
             )
             all_match = False
+    return all_match
 
+
+def check_metadata_compatibility(runs: list[pd.DataFrame]) -> bool:
+    """Require matching protocol metadata; model/checkpoint identity may differ."""
+    if not runs:
+        return False
+    metadata_list = [frame.attrs.get("metadata") for frame in runs]
+    if any(not isinstance(meta, dict) for meta in metadata_list):
+        warnings.warn("At least one run lacks valid metadata. Full protocol comparability is NOT established.")
+        return False
+
+    for frame, metadata in zip(runs, metadata_list):
+        if str(metadata.get("schemaVersion", "")) != "2.1":
+            warnings.warn(
+                f"{frame['_source_file'].iloc[0]} has unsupported/missing metadata schemaVersion "
+                f"{metadata.get('schemaVersion')!r}; expected '2.1'."
+            )
+            return False
+        required_metadata = ("targetSeed", "requestedEpisodes", "targetRegionFraction", "modelIdentifier")
+        missing_metadata = [key for key in required_metadata if key not in metadata]
+        if missing_metadata:
+            warnings.warn(
+                f"{frame['_source_file'].iloc[0]} metadata is missing required fields: {missing_metadata}."
+            )
+            return False
+        model_identifier = metadata.get("modelIdentifier")
+        if not isinstance(model_identifier, str) or not model_identifier.strip():
+            warnings.warn(f"{frame['_source_file'].iloc[0]} has an empty modelIdentifier in metadata.")
+            return False
+        try:
+            region = np.asarray(metadata.get("targetRegionFraction"), dtype=float)
+        except (TypeError, ValueError):
+            region = np.asarray([], dtype=float)
+        if region.shape != (3,) or not np.all(np.isfinite(region)):
+            warnings.warn(f"{frame['_source_file'].iloc[0]} has invalid targetRegionFraction metadata.")
+            return False
+        comparison = metadata.get("comparison")
+        if not isinstance(comparison, dict) or not comparison:
+            warnings.warn(f"{frame['_source_file'].iloc[0]} has no comparison configuration object.")
+            return False
+        missing_comparison = sorted(COMPARISON_METADATA_REQUIRED_FIELDS.difference(comparison))
+        if missing_comparison:
+            warnings.warn(
+                f"{frame['_source_file'].iloc[0]} comparison metadata is incomplete; missing fields: "
+                f"{missing_comparison}. Full protocol comparability is NOT established."
+            )
+            return False
+        for key in COMPARISON_METADATA_REQUIRED_FIELDS.difference(COMPARISON_NUMERIC_ARRAY_LENGTHS):
+            if key in {"jointConfiguration", "continuationChainConfiguration"}:
+                value = comparison.get(key)
+                if not isinstance(value, list) or (key == "jointConfiguration" and not value):
+                    warnings.warn(f"{frame['_source_file'].iloc[0]} has invalid {key} metadata.")
+                    return False
+            elif key in {"expectedContinuousActions", "expectedVectorObservations"}:
+                try:
+                    if int(comparison.get(key)) <= 0:
+                        raise ValueError()
+                except (TypeError, ValueError, OverflowError):
+                    warnings.warn(f"{frame['_source_file'].iloc[0]} has invalid {key} metadata.")
+                    return False
+            elif key == "spawnBoundaryMarginLocal":
+                try:
+                    if not math.isfinite(float(comparison.get(key))):
+                        raise ValueError()
+                except (TypeError, ValueError, OverflowError):
+                    warnings.warn(f"{frame['_source_file'].iloc[0]} has invalid {key} metadata.")
+                    return False
+            elif key not in {"jointConfiguration", "continuationChainConfiguration"}:
+                value = comparison.get(key)
+                if value is None or (isinstance(value, str) and not value.strip()):
+                    warnings.warn(f"{frame['_source_file'].iloc[0]} has empty {key} metadata.")
+                    return False
+        for key, expected_length in COMPARISON_NUMERIC_ARRAY_LENGTHS.items():
+            try:
+                values = np.asarray(comparison.get(key), dtype=float)
+            except (TypeError, ValueError):
+                values = np.asarray([], dtype=float)
+            if values.shape != (expected_length,) or not np.all(np.isfinite(values)):
+                warnings.warn(
+                    f"{frame['_source_file'].iloc[0]} has invalid {key}: expected "
+                    f"{expected_length} finite numeric values."
+                )
+                return False
+
+    reference_meta = metadata_list[0]
+    reference_comparison = reference_meta["comparison"]
+    reference_canonical = json.dumps(reference_comparison, sort_keys=True, separators=(",", ":"))
+    all_match = True
+    for frame, metadata in zip(runs[1:], metadata_list[1:]):
+        candidate_canonical = json.dumps(metadata["comparison"], sort_keys=True, separators=(",", ":"))
+        if candidate_canonical != reference_canonical:
+            reference_keys = set(reference_comparison)
+            candidate_keys = set(metadata["comparison"])
+            mismatches = sorted(
+                key for key in reference_keys | candidate_keys
+                if reference_comparison.get(key) != metadata["comparison"].get(key)
+            )
+            warnings.warn(
+                f"Protocol metadata differs between {runs[0]['_source_file'].iloc[0]} and "
+                f"{frame['_source_file'].iloc[0]}. Mismatched fields: {mismatches}. "
+                "Target-set equality alone is not sufficient for a valid checkpoint comparison."
+            )
+            all_match = False
+    return all_match
+
+
+def check_measured_timing_match(runs: list[pd.DataFrame]) -> bool:
+    """Validate within-run timing fields, then compare aligned episodes across runs."""
+    timing_columns = (
+        "PhysicsSamplesPerAgentDecisionAverage",
+        "PhysicsSamplesPerAgentDecisionMinimum",
+        "PhysicsSamplesPerAgentDecisionMaximum",
+    )
+    environment_columns = ("FixedDeltaTime", "TimeScale")
+    if not runs:
+        return False
+
+    extracted: list[dict[str, np.ndarray]] = []
+    for frame in runs:
+        source = str(frame["_source_file"].iloc[0])
+        required = timing_columns + environment_columns
+        missing = [column for column in required if column not in frame.columns]
+        if missing:
+            warnings.warn(f"{source} lacks timing/environment fields: {missing}.")
+            return False
+
+        values = {
+            column: pd.to_numeric(frame[column], errors="coerce").to_numpy(dtype=float)
+            for column in required
+        }
+        if any(not np.all(np.isfinite(array)) for array in values.values()):
+            warnings.warn(f"{source} has missing/non-finite timing or physics settings.")
+            return False
+
+        average = values[timing_columns[0]]
+        minimum = values[timing_columns[1]]
+        maximum = values[timing_columns[2]]
+        if (np.any(average <= 0.0) or np.any(minimum < 1.0) or
+                np.any(maximum < minimum) or np.any(average < minimum - 1e-6) or
+                np.any(average > maximum + 1e-6)):
+            warnings.warn(
+                f"{source} contains invalid samples-per-decision values; expected "
+                "1 <= minimum <= average <= maximum and average > 0."
+            )
+            return False
+
+        for column in environment_columns:
+            if np.any(values[column] <= 0.0) or not np.allclose(
+                values[column], values[column][0], rtol=0.0, atol=1e-9
+            ):
+                warnings.warn(f"{source} has non-positive or varying {column} within the run.")
+                return False
+
+        metadata = frame.attrs.get("metadata")
+        if isinstance(metadata, dict) and isinstance(metadata.get("comparison"), dict):
+            comparison = metadata["comparison"]
+            try:
+                physics_settings = np.asarray(comparison.get("physicsSettings", []), dtype=float)
+            except (TypeError, ValueError):
+                physics_settings = np.asarray([], dtype=float)
+            if physics_settings.shape == (9,):
+                if (not np.isclose(physics_settings[0], values["FixedDeltaTime"][0], rtol=0.0, atol=1e-9)
+                        or not np.isclose(physics_settings[1], values["TimeScale"][0], rtol=0.0, atol=1e-9)):
+                    warnings.warn(f"{source} episode timing fields disagree with metadata physicsSettings.")
+                    return False
+
+            row_metadata_checks = [
+                ("stableSuccessSettings", [
+                    "PositionToleranceM", "VelocityToleranceMPerS", "AccelerationToleranceMPerS2",
+                    "RequiredStableHoldPhysicsSteps", "RequireVelocityCondition", "RequireAccelerationCondition",
+                ]),
+                ("reachAndPostReachSettings", [
+                    "ReachDistanceM", "MaxReachDecisions", "PostReachDecisions",
+                ]),
+                ("controllerSettings", [
+                    "EffectiveActionChangeMagnitude", "EffectiveMaxAccumulatedChange",
+                ]),
+            ]
+            for metadata_key, columns in row_metadata_checks:
+                expected_values = np.asarray(comparison.get(metadata_key, []), dtype=float)
+                if expected_values.size < len(columns):
+                    warnings.warn(f"{source} metadata field {metadata_key} is too short to validate episode rows.")
+                    return False
+                for index, column in enumerate(columns):
+                    if column not in frame.columns:
+                        warnings.warn(f"{source} lacks {column}, needed to cross-check {metadata_key}.")
+                        return False
+                    recorded = pd.to_numeric(frame[column], errors="coerce").to_numpy(dtype=float)
+                    if not np.all(np.isfinite(recorded)) or not np.allclose(
+                        recorded, expected_values[index], rtol=0.0, atol=1e-6
+                    ):
+                        warnings.warn(
+                            f"{source} episode column {column} disagrees with metadata {metadata_key}."
+                        )
+                        return False
+
+        extracted.append(values)
+
+    reference = extracted[0]
+    all_match = True
+    for run_index, candidate in enumerate(extracted[1:], start=1):
+        source = str(runs[run_index]["_source_file"].iloc[0])
+        if len(runs[run_index]) != len(runs[0]):
+            warnings.warn(f"Episode counts differ; measured timing cannot be paired with {source}.")
+            all_match = False
+            continue
+
+        for column in timing_columns + environment_columns:
+            if not np.allclose(reference[column], candidate[column], rtol=0.0, atol=1e-6):
+                warnings.warn(
+                    f"Measured {column} differs between {runs[0]['_source_file'].iloc[0]} "
+                    f"and {source}; physics/decision timing may confound paired comparisons."
+                )
+                all_match = False
     return all_match
 
 
@@ -254,16 +552,6 @@ def describe(values: np.ndarray) -> dict[str, float | int]:
     }
 
 
-def wilson_interval(successes: int, trials: int, z: float = 1.96) -> tuple[float, float]:
-    if trials <= 0:
-        return math.nan, math.nan
-    p = successes / trials
-    denominator = 1.0 + z * z / trials
-    centre = (p + z * z / (2.0 * trials)) / denominator
-    margin = (z / denominator) * math.sqrt((p * (1.0 - p) / trials) + (z * z / (4.0 * trials * trials)))
-    return max(0.0, centre - margin), min(1.0, centre + margin)
-
-
 def build_summary(runs: list[pd.DataFrame]) -> pd.DataFrame:
     rows: list[dict[str, object]] = []
     for frame in runs:
@@ -275,34 +563,6 @@ def build_summary(runs: list[pd.DataFrame]) -> pd.DataFrame:
             result = describe(values)
             rows.append({"RunLabel": label, "SourceFile": source, "Metric": metric_name, **result})
 
-        success_values = selected_values(frame, "StableHoldSuccess", None)
-        trials = int(success_values.size)
-        successes = int(np.sum(success_values == 1))
-        low, high = wilson_interval(successes, trials)
-        rows.append({
-            "RunLabel": label,
-            "SourceFile": source,
-            "Metric": "Stable-hold success rate (95% Wilson CI lower)",
-            "N": trials,
-            "Mean": low,
-            "Median": math.nan,
-            "SampleStdDev": math.nan,
-            "P25": math.nan,
-            "P75": math.nan,
-            "P90": math.nan,
-        })
-        rows.append({
-            "RunLabel": label,
-            "SourceFile": source,
-            "Metric": "Stable-hold success rate (95% Wilson CI upper)",
-            "N": trials,
-            "Mean": high,
-            "Median": math.nan,
-            "SampleStdDev": math.nan,
-            "P25": math.nan,
-            "P75": math.nan,
-            "P90": math.nan,
-        })
 
     return pd.DataFrame(rows)
 
@@ -335,40 +595,96 @@ def make_boxplot(runs: list[pd.DataFrame], value_column: str, filter_column: str
 
 
 def make_success_plot(runs: list[pd.DataFrame], output_path: Path) -> None:
-    labels: list[str] = []
-    rates: list[float] = []
-    lower_errors: list[float] = []
-    upper_errors: list[float] = []
+    """Plot the three distinct episode outcomes without IID confidence intervals."""
+    labels = [str(frame["RunLabel"].iloc[0]) for frame in runs]
+    series = [
+        ("First reach", "ReachedReachDistance"),
+        ("Terminal proximity", "TerminalProximityAtEpisodeEnd"),
+        ("N-step stable hold", "StableHoldSuccess"),
+    ]
+    values_by_series: list[list[float]] = []
+    for _, column in series:
+        rates: list[float] = []
+        for frame in runs:
+            values = selected_values(frame, column, None)
+            rates.append(float(np.mean(values == 1)) if values.size else math.nan)
+        values_by_series.append(rates)
 
-    for frame in runs:
-        values = selected_values(frame, "StableHoldSuccess", None)
-        if not values.size:
-            continue
-        successes = int(np.sum(values == 1))
-        trials = int(values.size)
-        rate = successes / trials
-        low, high = wilson_interval(successes, trials)
-        labels.append(str(frame["RunLabel"].iloc[0]))
-        rates.append(rate)
-        lower_errors.append(rate - low)
-        upper_errors.append(high - rate)
-
-    if not rates:
+    if not any(np.isfinite(value) for values in values_by_series for value in values):
         return
 
-    fig, ax = plt.subplots(figsize=(max(7, len(labels) * 1.4), 5))
+    fig, ax = plt.subplots(figsize=(max(8, len(labels) * 1.6), 5.2))
     positions = np.arange(len(labels))
-    ax.bar(positions, rates)
-    ax.errorbar(positions, rates, yerr=np.array([lower_errors, upper_errors]), fmt="none", capsize=4)
+    width = 0.24
+    offsets = np.linspace(-width, width, len(series))
+    for (series_label, _), rates, offset in zip(series, values_by_series, offsets):
+        ax.bar(positions + offset, rates, width=width, label=series_label)
     ax.set_xticks(positions)
     ax.set_xticklabels(labels)
     ax.set_ylim(0.0, 1.0)
-    ax.set_ylabel("Stable-hold success rate")
-    ax.set_title("Fixed-set evaluation: stable-hold success rate (95% Wilson intervals)")
+    ax.set_ylabel("Empirical proportion of fixed target set")
+    ax.set_title("Fixed-set outcomes: reach, endpoint proximity and N-step stable hold")
     ax.grid(axis="y", alpha=0.25)
+    ax.legend()
     fig.tight_layout()
     fig.savefig(output_path, dpi=160)
     plt.close(fig)
+
+
+def write_paired_target_comparisons(
+    runs: list[pd.DataFrame],
+    output_dir: Path,
+    target_sets_match: bool,
+    protocol_metadata_match: bool,
+) -> None:
+    """Export episode-matched deltas only when the full benchmark protocol matches."""
+    if len(runs) < 2 or not target_sets_match or not protocol_metadata_match:
+        warnings.warn(
+            "Paired per-target deltas were not generated: identical fixed targets, matching "
+            "protocol metadata and matching measured timing are all required."
+        )
+        return
+
+    metric_columns = [
+        "StableHoldSuccess", "ReachedReachDistance", "TerminalProximityAtEpisodeEnd",
+        "GaussianSpeedProfileSimilarity01", "CartesianDimensionlessSquaredJerk", "SPARC",
+        "MinimumJerkSpeedProfileRMSE", "PathLengthRatio", "PeakToMeanSpeedRatio",
+    ]
+    reference = runs[0].set_index("Episode", drop=False)
+    rows: list[dict[str, object]] = []
+    for candidate_frame in runs[1:]:
+        candidate = candidate_frame.set_index("Episode", drop=False)
+        reference_label = str(runs[0]["RunLabel"].iloc[0])
+        candidate_label = str(candidate_frame["RunLabel"].iloc[0])
+        for episode_id in reference.index:
+            if episode_id not in candidate.index:
+                continue
+            left = reference.loc[episode_id]
+            right = candidate.loc[episode_id]
+            row: dict[str, object] = {
+                "ReferenceRun": reference_label,
+                "ComparisonRun": candidate_label,
+                "Episode": int(episode_id),
+                "TargetWorldX": float(left["TargetWorldX"]),
+                "TargetWorldY": float(left["TargetWorldY"]),
+                "TargetWorldZ": float(left["TargetWorldZ"]),
+                "PairingBasis": "Episode index and identical ordered target coordinates; protocol metadata and measured timing match",
+            }
+            for column in metric_columns:
+                if column not in reference.columns or column not in candidate.columns:
+                    continue
+                left_value = pd.to_numeric(pd.Series([left[column]]), errors="coerce").iloc[0]
+                right_value = pd.to_numeric(pd.Series([right[column]]), errors="coerce").iloc[0]
+                row[column + "_Reference"] = left_value
+                row[column + "_Comparison"] = right_value
+                row[column + "_Delta_ComparisonMinusReference"] = (
+                    float(right_value - left_value)
+                    if pd.notna(left_value) and pd.notna(right_value) else math.nan
+                )
+            rows.append(row)
+
+    if rows:
+        pd.DataFrame(rows).to_csv(output_dir / "paired_target_level_deltas.csv", index=False)
 
 
 def parse_normalized_speed_profile(value: object) -> np.ndarray:
@@ -381,7 +697,9 @@ def parse_normalized_speed_profile(value: object) -> np.ndarray:
         return np.array([], dtype=float)
     if values.size != 101 or not np.all(np.isfinite(values)):
         return np.array([], dtype=float)
-    return values
+    if np.any(values < -1e-6) or np.any(values > 1.0 + 1e-6):
+        return np.array([], dtype=float)
+    return np.clip(values, 0.0, 1.0)
 
 
 def minimum_jerk_speed_reference() -> np.ndarray:
@@ -423,16 +741,21 @@ def extract_profiles(frame: pd.DataFrame) -> list[tuple[int, np.ndarray]]:
                 continue
         profile = parse_normalized_speed_profile(row.get(profile_column))
         if profile.size:
+            if abs(float(profile[0])) > 1e-4:
+                warnings.warn(
+                    f"Episode {row.get('Episode')} in {frame.attrs.get('source_path')} "
+                    "does not start at normalized speed zero; check the synchronized reset baseline."
+                )
             episode = int(row["Episode"]) if pd.notna(row.get("Episode")) else -1
             profiles.append((episode, profile))
     return profiles
 
 
 def make_speed_profile_plots(runs: list[pd.DataFrame], output_dir: Path) -> None:
-    """Plot individual normalized speed curves and compare run means to minimum jerk."""
+    """Plot full episode-start-to-first-reach profiles against minimum-jerk and Gaussian references."""
     time_axis = np.linspace(0.0, 1.0, 101)
     reference = minimum_jerk_speed_reference()
-    mean_comparison: list[tuple[str, np.ndarray]] = []
+    mean_comparison: list[tuple[str, np.ndarray, np.ndarray]] = []
     diagnostic_rows: list[dict[str, object]] = []
 
     for frame in runs:
@@ -441,16 +764,51 @@ def make_speed_profile_plots(runs: list[pd.DataFrame], output_dir: Path) -> None
         if not profiles:
             warnings.warn(
                 f"No valid 101-point speed profiles found for {label}. "
-                "Re-evaluate with the updated Unity CSV logger to export profiles."
+                "Re-evaluate with the updated Unity CSV logger to export full episode-start profiles."
             )
             continue
 
         matrix = np.vstack([profile for _, profile in profiles])
         mean_profile = np.mean(matrix, axis=0)
         std_profile = np.std(matrix, axis=0, ddof=1) if matrix.shape[0] > 1 else np.zeros(matrix.shape[1])
-        mean_comparison.append((label, mean_profile))
 
-        fig, ax = plt.subplots(figsize=(9, 5))
+        fitted_gaussian_curves: list[np.ndarray] = []
+        if {"Episode", "GaussianSpeedProfileSimilarityValid", "GaussianFitCenterNormalizedTime",
+            "GaussianFitSigmaNormalizedTime"}.issubset(frame.columns):
+            for episode_id, _ in profiles:
+                rows = frame[frame["Episode"] == episode_id]
+                if rows.empty:
+                    continue
+                row = rows.iloc[0]
+                if pd.to_numeric(pd.Series([row["GaussianSpeedProfileSimilarityValid"]]), errors="coerce").iloc[0] != 1:
+                    continue
+                center = pd.to_numeric(pd.Series([row["GaussianFitCenterNormalizedTime"]]), errors="coerce").iloc[0]
+                sigma = pd.to_numeric(pd.Series([row["GaussianFitSigmaNormalizedTime"]]), errors="coerce").iloc[0]
+                if not np.isfinite(center) or not np.isfinite(sigma) or sigma <= 0:
+                    continue
+                gaussian = np.exp(-0.5 * ((time_axis - float(center)) / float(sigma)) ** 2)
+                fitted_gaussian_curves.append(gaussian)
+                observed = next((profile for eid, profile in profiles if eid == episode_id), None)
+                if observed is not None:
+                    diagnostic_rows.append({
+                        "RunLabel": label,
+                        "Episode": episode_id,
+                        "RecomputedMinimumJerkRMSE": profile_rmse(observed, reference),
+                        "RecomputedMinimumJerkCorrelation": profile_correlation(observed, reference),
+                        "LoggedGaussianSimilarity01": float(row["GaussianSpeedProfileSimilarity01"])
+                            if pd.notna(row.get("GaussianSpeedProfileSimilarity01")) else math.nan,
+                        "RecomputedGaussianSimilarity01": 1.0 - profile_rmse(observed, gaussian),
+                        "GaussianFitCenterNormalizedTime": float(center),
+                        "GaussianFitSigmaNormalizedTime": float(sigma),
+                    })
+
+        mean_gaussian = (
+            np.mean(np.vstack(fitted_gaussian_curves), axis=0)
+            if fitted_gaussian_curves else np.full(time_axis.shape, np.nan, dtype=float)
+        )
+        mean_comparison.append((label, mean_profile, mean_gaussian))
+
+        fig, ax = plt.subplots(figsize=(9, 5.2))
         for _, profile in profiles:
             ax.plot(time_axis, profile, alpha=0.12, linewidth=0.8)
         ax.fill_between(
@@ -460,15 +818,17 @@ def make_speed_profile_plots(runs: list[pd.DataFrame], output_dir: Path) -> None
             alpha=0.18,
             label="Mean ± 1 SD",
         )
-        ax.plot(time_axis, mean_profile, linewidth=2.2, label="Run mean")
+        ax.plot(time_axis, mean_profile, linewidth=2.2, label="Observed run mean")
         ax.plot(time_axis, reference, linestyle="--", linewidth=1.8,
-                label="Ideal minimum-jerk reference")
+                label="Ideal rest-to-rest minimum-jerk reference")
+        if np.isfinite(mean_gaussian).any():
+            ax.plot(time_axis, mean_gaussian, linestyle="-.", linewidth=1.8,
+                    label="Mean best-fit Gaussian bell curve")
         ax.set_xlim(0.0, 1.0)
         ax.set_ylim(bottom=0.0, top=1.05)
-        ax.axvline(1.0, linestyle=":", linewidth=1.2, label="First reach event")
-        ax.set_xlabel("Normalized episode time (0 = start, 1 = first reach)")
+        ax.set_xlabel("Normalized episode time (0 = synchronized reset, 1 = first reach-distance crossing)")
         ax.set_ylabel("Speed / peak speed")
-        ax.set_title(f"Episode-start-to-first-reach speed profiles — {label} (N={len(profiles)})")
+        ax.set_title(f"Full start-to-first-reach speed profiles — {label} (N={len(profiles)})")
         ax.grid(alpha=0.25)
         ax.legend()
         fig.tight_layout()
@@ -476,40 +836,20 @@ def make_speed_profile_plots(runs: list[pd.DataFrame], output_dir: Path) -> None
         fig.savefig(output_dir / f"speed_profile_{safe_label}.png", dpi=160)
         plt.close(fig)
 
-        for episode, profile in profiles:
-            diagnostic_rows.append({
-                "RunLabel": label,
-                "Episode": episode,
-                "RecomputedMinimumJerkRMSE": profile_rmse(profile, reference),
-                "RecomputedMinimumJerkCorrelation": profile_correlation(profile, reference),
-                "LoggedPeakToMeanSpeedRatio": (
-                    float(frame.loc[frame["Episode"] == episode, "PeakToMeanSpeedRatio"].iloc[0])
-                    if "PeakToMeanSpeedRatio" in frame.columns
-                    and (frame["Episode"] == episode).any()
-                    and pd.notna(frame.loc[frame["Episode"] == episode, "PeakToMeanSpeedRatio"].iloc[0])
-                    else math.nan
-                ),
-                "LoggedPathLengthRatio": (
-                    float(frame.loc[frame["Episode"] == episode, "PathLengthRatio"].iloc[0])
-                    if "PathLengthRatio" in frame.columns
-                    and (frame["Episode"] == episode).any()
-                    and pd.notna(frame.loc[frame["Episode"] == episode, "PathLengthRatio"].iloc[0])
-                    else math.nan
-                ),
-            })
-
     if mean_comparison:
         fig, ax = plt.subplots(figsize=(10, 5.5))
-        for label, mean_profile in mean_comparison:
-            ax.plot(time_axis, mean_profile, linewidth=2, label=label)
+        for label, mean_profile, mean_gaussian in mean_comparison:
+            ax.plot(time_axis, mean_profile, linewidth=2, label=f"{label} observed")
+            if np.isfinite(mean_gaussian).any():
+                ax.plot(time_axis, mean_gaussian, linestyle="-.", linewidth=1.3,
+                        label=f"{label} fitted Gaussian")
         ax.plot(time_axis, reference, linestyle="--", linewidth=2,
-                label="Ideal minimum-jerk reference")
+                label="Ideal rest-to-rest minimum-jerk reference")
         ax.set_xlim(0.0, 1.0)
         ax.set_ylim(bottom=0.0, top=1.05)
-        ax.axvline(1.0, linestyle=":", linewidth=1.2, label="First reach event")
-        ax.set_xlabel("Normalized episode time (0 = start, 1 = first reach)")
+        ax.set_xlabel("Normalized episode time (0 = synchronized reset, 1 = first reach-distance crossing)")
         ax.set_ylabel("Speed / peak speed")
-        ax.set_title("Mean episode-start-to-first-reach speed profile by checkpoint")
+        ax.set_title("Full episode-start-to-first-reach speed profiles by checkpoint")
         ax.grid(alpha=0.25)
         ax.legend()
         fig.tight_layout()
@@ -937,50 +1277,59 @@ def _unwrap_and_resample_swivel_episode(
     branch_reference_degrees: float,
     maximum_phase_gap: float = 0.05,
 ) -> np.ndarray | None:
-    """Interpolate one already-unwrapped episode curve without bridging large singularity gaps."""
+    """Resample each continuous swivel segment separately; never bridge a singularity."""
     required = ("NormalizedEpisodePhase", "SwivelUnwrappedAngleDeg", "SwivelValid")
     if any(column not in episode_rows.columns for column in required):
         return None
 
     rows = episode_rows.copy()
-    rows["NormalizedEpisodePhase"] = pd.to_numeric(rows["NormalizedEpisodePhase"], errors="coerce")
-    rows["SwivelUnwrappedAngleDeg"] = pd.to_numeric(rows["SwivelUnwrappedAngleDeg"], errors="coerce")
-    rows["SwivelValid"] = pd.to_numeric(rows["SwivelValid"], errors="coerce")
+    for column in required:
+        rows[column] = pd.to_numeric(rows[column], errors="coerce")
     rows = rows[
         (rows["SwivelValid"] == 1)
         & rows["NormalizedEpisodePhase"].notna()
         & rows["SwivelUnwrappedAngleDeg"].notna()
     ].sort_values("NormalizedEpisodePhase")
-    if len(rows) < 2:
+    if rows.empty:
         return None
 
-    collapsed = rows.groupby("NormalizedEpisodePhase", as_index=False)["SwivelUnwrappedAngleDeg"].mean()
-    phase = collapsed["NormalizedEpisodePhase"].to_numpy(dtype=float)
-    angle = collapsed["SwivelUnwrappedAngleDeg"].to_numpy(dtype=float)
-    if phase.size < 2 or not np.all(np.isfinite(phase)) or not np.all(np.isfinite(angle)):
-        return None
-
-    # Each episode's unwrapped sequence may start on a different 360-degree branch.
-    # Align its starting direction to a shared circular reference before averaging.
-    branch_shift = 360.0 * round((branch_reference_degrees - angle[0]) / 360.0)
-    angle = angle + branch_shift
+    # New Unity logs include ContinuitySegmentId. A segment ID changes after
+    # every invalid geometry sample, so interpolation is confined to contiguous
+    # valid runs. Legacy files without the field are treated as one segment.
+    if "ContinuitySegmentId" in rows.columns:
+        rows["ContinuitySegmentId"] = pd.to_numeric(rows["ContinuitySegmentId"], errors="coerce")
+        segment_groups = list(rows.groupby("ContinuitySegmentId", sort=True, dropna=False))
+    else:
+        segment_groups = [(0, rows)]
 
     resampled = np.full(grid.shape, np.nan, dtype=float)
-    inside = (grid >= phase[0]) & (grid <= phase[-1])
-    if not np.any(inside):
-        return resampled
-    resampled[inside] = np.interp(grid[inside], phase, angle)
+    contributed = False
+    for _, segment in segment_groups:
+        collapsed = segment.groupby("NormalizedEpisodePhase", as_index=False)["SwivelUnwrappedAngleDeg"].mean()
+        phase = collapsed["NormalizedEpisodePhase"].to_numpy(dtype=float)
+        angle = collapsed["SwivelUnwrappedAngleDeg"].to_numpy(dtype=float)
+        if phase.size < 2 or not np.all(np.isfinite(phase)) or not np.all(np.isfinite(angle)):
+            continue
 
-    # Do not silently interpolate through a long period where the SEW geometry
-    # was singular. Small gaps caused by an isolated invalid physics sample remain
-    # interpolated; gaps larger than the threshold stay blank in the aggregate.
-    phase_gaps = np.diff(phase)
-    for index, gap in enumerate(phase_gaps):
-        if gap > maximum_phase_gap:
-            gap_mask = (grid > phase[index]) & (grid < phase[index + 1])
-            resampled[gap_mask] = np.nan
+        # Re-align each segment's arbitrary 360-degree branch to a common
+        # circular reference without inferring rotation across the invalid gap.
+        branch_shift = 360.0 * round((branch_reference_degrees - angle[0]) / 360.0)
+        angle = angle + branch_shift
+        inside = (grid >= phase[0]) & (grid <= phase[-1])
+        if np.any(inside):
+            segment_curve = np.interp(grid[inside], phase, angle)
+            indices = np.flatnonzero(inside)
+            resampled[indices] = segment_curve
+            contributed = True
 
-    return resampled
+        # Do not bridge even a long temporal gap inside a nominal continuity
+        # segment; singularity transitions are already represented by IDs.
+        for index, gap in enumerate(np.diff(phase)):
+            if gap > maximum_phase_gap:
+                gap_mask = (grid > phase[index]) & (grid < phase[index + 1])
+                resampled[gap_mask] = np.nan
+
+    return resampled if contributed else None
 
 
 def make_swivel_angle_plots(runs: list[pd.DataFrame], output_dir: Path) -> None:
@@ -991,9 +1340,9 @@ def make_swivel_angle_plots(runs: list[pd.DataFrame], output_dir: Path) -> None:
     invalid_reason_rows: list[dict[str, object]] = []
     run_mean_curves: list[tuple[str, np.ndarray, np.ndarray]] = []
     scalar_specs = [
-        ("SwivelRangeDeg", "SEW swivel range", "swivel_angle_range_boxplot.png"),
-        ("SwivelTotalAngularTravelDeg", "SEW total angular travel", "swivel_total_angular_travel_boxplot.png"),
-        ("SwivelAngleAtReachDeg", "SEW swivel angle at first reach", "swivel_angle_at_reach_boxplot.png"),
+        ("SwivelMaxContiguousRangeDeg", "SEW maximum contiguous-segment swivel range", "swivel_angle_range_boxplot.png", "SwivelRangeComplete"),
+        ("SwivelObservedAngularTravelDeg", "SEW observed adjacent-sample angular travel", "swivel_total_angular_travel_boxplot.png", "SwivelTravelComplete"),
+        ("SwivelAngleAtReachDeg", "SEW swivel angle at first reach", "swivel_angle_at_reach_boxplot.png", "ReachedReachDistance"),
     ]
 
     for episode_frame in runs:
@@ -1027,7 +1376,7 @@ def make_swivel_angle_plots(runs: list[pd.DataFrame], output_dir: Path) -> None:
 
         for column in ("Episode", "EpisodeReachedTarget", "PhaseCoordinateValid",
                        "NormalizedEpisodePhase", "SwivelValid", "SwivelAngleDeg",
-                       "SwivelUnwrappedAngleDeg"):
+                       "SwivelUnwrappedAngleDeg", "ContinuitySegmentId"):
             if column in profile.columns:
                 profile[column] = pd.to_numeric(profile[column], errors="coerce")
 
@@ -1134,18 +1483,23 @@ def make_swivel_angle_plots(runs: list[pd.DataFrame], output_dir: Path) -> None:
 
         run_rows = episode_frame.copy()
         scalar_columns = [
-            "SwivelStartAngleDeg", "SwivelAngleAtReachDeg", "SwivelEndAngleDeg",
-            "SwivelRangeDeg", "SwivelTotalAngularTravelDeg", "SwivelValidSampleFraction",
+            ("SwivelStartAngleDeg", None, "all attempted episodes"),
+            ("SwivelAngleAtReachDeg", "ReachedReachDistance", "first-reach episodes"),
+            ("SwivelEndAngleDeg", None, "all attempted episodes"),
+            ("SwivelMaxContiguousRangeDeg", "SwivelRangeComplete", "complete swivel traces only"),
+            ("SwivelObservedAngularTravelDeg", "SwivelTravelComplete", "complete swivel traces only"),
+            ("SwivelValidSampleFraction", None, "all attempted episodes"),
         ]
-        for metric_column in scalar_columns:
+        def append_scalar_summary(metric_column: str, selected: pd.DataFrame, population: str) -> None:
             values = (
-                pd.to_numeric(run_rows[metric_column], errors="coerce").to_numpy(dtype=float)
-                if metric_column in run_rows.columns else np.array([], dtype=float)
+                pd.to_numeric(selected[metric_column], errors="coerce").to_numpy(dtype=float)
+                if metric_column in selected.columns else np.array([], dtype=float)
             )
             values = values[np.isfinite(values)]
             scalar_summary_rows.append({
                 "RunLabel": label,
                 "Metric": metric_column,
+                "EpisodePopulation": population,
                 "ValidEpisodes": int(values.size),
                 "Mean": float(np.mean(values)) if values.size else math.nan,
                 "Median": float(np.median(values)) if values.size else math.nan,
@@ -1153,6 +1507,22 @@ def make_swivel_angle_plots(runs: list[pd.DataFrame], output_dir: Path) -> None:
                 "P25": float(np.percentile(values, 25)) if values.size else math.nan,
                 "P75": float(np.percentile(values, 75)) if values.size else math.nan,
             })
+
+        for metric_column, filter_column, population in scalar_columns:
+            selected = run_rows
+            if filter_column and filter_column in selected.columns:
+                selected = selected[selected[filter_column] == 1]
+            append_scalar_summary(metric_column, selected, population)
+
+        # Keep partially observed values visible in the summary, but never mix
+        # them into the complete-trace population above.
+        for metric_column, complete_column in (
+            ("SwivelMaxContiguousRangeDeg", "SwivelRangeComplete"),
+            ("SwivelObservedAngularTravelDeg", "SwivelTravelComplete"),
+        ):
+            if metric_column in run_rows.columns and complete_column in run_rows.columns:
+                partial = run_rows[pd.to_numeric(run_rows[complete_column], errors="coerce") == 0]
+                append_scalar_summary(metric_column, partial, "partial observed traces only")
 
     if profile_summary_rows:
         pd.DataFrame(profile_summary_rows).to_csv(
@@ -1186,13 +1556,16 @@ def make_swivel_angle_plots(runs: list[pd.DataFrame], output_dir: Path) -> None:
 
     # Cross-run boxplots summarize episode-level scalar metrics. The profile graph
     # remains the primary view because it preserves when the arm changes posture.
-    for metric_column, title, filename in scalar_specs:
+    for metric_column, title, filename, filter_column in scalar_specs:
         distributions: list[np.ndarray] = []
         labels: list[str] = []
         for frame in runs:
             if metric_column not in frame.columns:
                 continue
-            values = pd.to_numeric(frame[metric_column], errors="coerce").dropna().to_numpy(dtype=float)
+            selected = frame
+            if filter_column in frame.columns:
+                selected = frame[frame[filter_column] == 1]
+            values = pd.to_numeric(selected[metric_column], errors="coerce").dropna().to_numpy(dtype=float)
             values = values[np.isfinite(values)]
             if values.size:
                 distributions.append(values)
@@ -1231,9 +1604,23 @@ def main() -> int:
 
     same_targets = check_target_sets(runs)
     if same_targets:
-        print("Target-set check: PASS — runs have the same ordered target positions and seed.")
+        print("Target-set check: PASS — complete ordered episode IDs, target seed and target coordinates match.")
     else:
-        print("Target-set check: WARNING — at least one run does not share the same ordered target set.")
+        print("Target-set check: FAIL/WARNING — target-set identity or episode data integrity is not established.")
+
+    same_protocol = check_metadata_compatibility(runs)
+    print(
+        "Protocol metadata check: PASS — scene, robot/joint configuration, reset, controller, "
+        "reward, success thresholds, inference settings and physics configuration match."
+        if same_protocol else
+        "Protocol metadata check: FAIL/WARNING — full experimental comparability is not established."
+    )
+    same_measured_timing = check_measured_timing_match(runs)
+    print(
+        "Measured timing check: PASS — actual physics samples per Agent decision match."
+        if same_measured_timing else
+        "Measured timing check: FAIL/WARNING — measured decision timing differs or is incomplete."
+    )
 
     if args.output_dir:
         output_dir = Path(args.output_dir).expanduser().resolve()
@@ -1247,7 +1634,12 @@ def main() -> int:
     summary_path = output_dir / "fixed_evaluation_comparison_summary.csv"
     summary.to_csv(summary_path, index=False)
 
-    make_success_plot(runs, output_dir / "stable_hold_success_rate.png")
+    make_success_plot(runs, output_dir / "episode_outcome_rates.png")
+    write_paired_target_comparisons(
+        runs, output_dir,
+        target_sets_match=same_targets,
+        protocol_metadata_match=(same_protocol and same_measured_timing),
+    )
     make_boxplot(runs, "CartesianDimensionlessSquaredJerk", "JerkValid",
                  "Cartesian dimensionless squared jerk (valid reach episodes)",
                  "Dimensionless squared jerk (lower is smoother)",
@@ -1255,12 +1647,13 @@ def main() -> int:
     make_boxplot(runs, "SPARC", "SPARCValid",
                  "SPARC (valid reach episodes)", "SPARC (higher / closer to zero is smoother)",
                  output_dir / "sparc_boxplot.png")
-    make_boxplot(runs, "HoldDistanceStdDevM", "HoldDistanceStdDevValid",
-                 "Hold-distance standard deviation", "Distance standard deviation (m; lower is steadier)",
-                 output_dir / "hold_distance_std_boxplot.png")
-    make_boxplot(runs, "SettlingTimeSteps", "StableHoldSuccess",
-                 "Settling time (successful episodes only)", "Agent decisions (lower is faster)",
-                 output_dir / "settling_time_boxplot.png")
+    make_boxplot(runs, "SuccessfulStableSequenceDistanceStdDevM", "SuccessfulStableSequenceDistanceStdDevValid",
+                 "Distance standard deviation during the successful N-step interval",
+                 "Distance standard deviation (m; lower is steadier)",
+                 output_dir / "successful_stable_sequence_distance_std_boxplot.png")
+    make_boxplot(runs, "StableHoldCompletionPhysicsStep", "StableHoldSuccess",
+                 "Stable-hold completion physics step (successful episodes only)", "Unity physics steps (lower is faster)",
+                 output_dir / "stable_hold_completion_physics_step_boxplot.png")
     make_boxplot(runs, "PathLengthRatio", "PathLengthRatioValid",
                  "Path length ratio (valid reach episodes)",
                  "Actual smoothed path / straight-line displacement (ideal = 1)",
@@ -1276,6 +1669,10 @@ def main() -> int:
                  "Minimum-jerk speed-profile correlation",
                  "Pearson correlation (higher is closer)",
                  output_dir / "minimum_jerk_speed_profile_correlation_boxplot.png")
+    make_boxplot(runs, "GaussianSpeedProfileSimilarity01", "GaussianSpeedProfileSimilarityValid",
+                 "Gaussian bell-curve speed-profile similarity",
+                 "Similarity = 1 - normalized RMSE (0 to 1; higher is closer)",
+                 output_dir / "gaussian_speed_profile_similarity_boxplot.png")
     make_speed_profile_plots(runs, output_dir)
     make_joint_movement_plots(runs, output_dir)
     make_joint_command_profile_plots(runs, output_dir)
@@ -1285,8 +1682,8 @@ def main() -> int:
     print(f"Processed {len(runs)} run(s).")
     print(f"Comparison summary: {summary_path}")
     print(f"Plots: {output_dir}")
-    if not same_targets:
-        print("Do not interpret these plots as a paired checkpoint comparison until target sets match.")
+    if not (same_targets and same_protocol and same_measured_timing):
+        print("Do not interpret these plots as a paired checkpoint comparison: target, protocol, and measured-timing checks must all pass.")
     return 0
 
 

@@ -58,11 +58,14 @@ public sealed class SwivelAngleEvaluator
     private bool previousSampleWasValid;
     private float previousRawAngleDegrees;
     private float previousUnwrappedAngleDegrees;
-    private float minimumUnwrappedAngleDegrees;
-    private float maximumUnwrappedAngleDegrees;
+    private float currentSegmentMinimumAngleDegrees;
+    private float currentSegmentMaximumAngleDegrees;
+    private float maximumContiguousSegmentRangeDegrees;
     private float totalAngularTravelDegrees;
     private int validSampleCount;
     private int invalidSampleCount;
+    private int adjacentValidPairCount;
+    private int continuitySegmentId;
 
     public bool IsConfigured => configured;
 
@@ -181,7 +184,7 @@ public sealed class SwivelAngleEvaluator
     }
 
     /// <summary>Reset the sample history. The first FixedUpdate sample becomes phase zero.</summary>
-    public void Begin()
+    public void Begin(float synchronizedStartTimeSeconds)
     {
         samples.Clear();
         isSampling = configured;
@@ -196,11 +199,18 @@ public sealed class SwivelAngleEvaluator
         previousSampleWasValid = false;
         previousRawAngleDegrees = 0f;
         previousUnwrappedAngleDegrees = 0f;
-        minimumUnwrappedAngleDegrees = 0f;
-        maximumUnwrappedAngleDegrees = 0f;
+        currentSegmentMinimumAngleDegrees = 0f;
+        currentSegmentMaximumAngleDegrees = 0f;
+        maximumContiguousSegmentRangeDegrees = 0f;
         totalAngularTravelDegrees = 0f;
         validSampleCount = 0;
         invalidSampleCount = 0;
+        adjacentValidPairCount = 0;
+        continuitySegmentId = 0;
+
+        // Seed the trajectory with the first synchronized post-reset posture.
+        if (isSampling)
+            AppendSample(synchronizedStartTimeSeconds);
     }
 
     /// <summary>Call once from FixedUpdate while fixed evaluation is active.</summary>
@@ -264,23 +274,36 @@ public sealed class SwivelAngleEvaluator
         {
             if (!hasPreviousValidAngle)
             {
+                // A new continuity segment begins here. Its absolute angle is
+                // valid, but no angular travel is inferred across a singular gap.
                 unwrappedAngleDegrees = rawAngleDegrees;
+                currentSegmentMinimumAngleDegrees = unwrappedAngleDegrees;
+                currentSegmentMaximumAngleDegrees = unwrappedAngleDegrees;
                 hasPreviousValidAngle = true;
-                minimumUnwrappedAngleDegrees = unwrappedAngleDegrees;
-                maximumUnwrappedAngleDegrees = unwrappedAngleDegrees;
             }
             else
             {
                 float delta = Mathf.DeltaAngle(previousRawAngleDegrees, rawAngleDegrees);
                 unwrappedAngleDegrees = previousUnwrappedAngleDegrees + delta;
-
-                // Only count angular travel between adjacent valid physics samples.
-                // Motion while the geometry is singular is not identifiable from SEW.
                 if (previousSampleWasValid)
+                {
                     totalAngularTravelDegrees += Mathf.Abs(delta);
-
-                minimumUnwrappedAngleDegrees = Mathf.Min(minimumUnwrappedAngleDegrees, unwrappedAngleDegrees);
-                maximumUnwrappedAngleDegrees = Mathf.Max(maximumUnwrappedAngleDegrees, unwrappedAngleDegrees);
+                    adjacentValidPairCount++;
+                    currentSegmentMinimumAngleDegrees = Mathf.Min(currentSegmentMinimumAngleDegrees, unwrappedAngleDegrees);
+                    currentSegmentMaximumAngleDegrees = Mathf.Max(currentSegmentMaximumAngleDegrees, unwrappedAngleDegrees);
+                    maximumContiguousSegmentRangeDegrees = Mathf.Max(
+                        maximumContiguousSegmentRangeDegrees,
+                        currentSegmentMaximumAngleDegrees - currentSegmentMinimumAngleDegrees);
+                }
+                else
+                {
+                    // Defensive path: start a new segment instead of carrying the
+                    // previous unwrapped branch across a singularity.
+                    unwrappedAngleDegrees = rawAngleDegrees;
+                    currentSegmentMinimumAngleDegrees = unwrappedAngleDegrees;
+                    currentSegmentMaximumAngleDegrees = unwrappedAngleDegrees;
+                    continuitySegmentId++;
+                }
             }
 
             previousRawAngleDegrees = rawAngleDegrees;
@@ -291,6 +314,8 @@ public sealed class SwivelAngleEvaluator
         else
         {
             previousSampleWasValid = false;
+            hasPreviousValidAngle = false;
+            continuitySegmentId++;
             invalidSampleCount++;
         }
 
@@ -302,7 +327,8 @@ public sealed class SwivelAngleEvaluator
             shoulderWristDistanceMeters,
             elbowProjectionMagnitudeMeters,
             referenceProjectionMagnitude,
-            valid ? string.Empty : invalidReason));
+            valid ? string.Empty : invalidReason,
+            continuitySegmentId));
     }
 
     private bool TryCalculateAngle(
@@ -393,7 +419,9 @@ public sealed class SwivelAngleEvaluator
         bool startValid = firstSample != null && firstSample.Valid;
         bool endValid = finalSample != null && finalSample.Valid;
         bool reachValid = reachSample != null && reachSample.Valid;
-        bool rangeValid = validSampleCount >= 2;
+        bool rangeValid = adjacentValidPairCount > 0;
+        bool rangeComplete = rangeValid && invalidSampleCount == 0;
+        bool travelComplete = rangeComplete;
         return new SwivelAngleMetrics(
             configured,
             hasReachedTarget,
@@ -402,11 +430,14 @@ public sealed class SwivelAngleEvaluator
             endValid,
             validSampleCount,
             invalidSampleCount,
+            adjacentValidPairCount,
             startValid ? firstSample.UnwrappedAngleDegrees : float.NaN,
             reachValid ? reachSample.UnwrappedAngleDegrees : float.NaN,
             endValid ? finalSample.UnwrappedAngleDegrees : float.NaN,
-            rangeValid ? maximumUnwrappedAngleDegrees - minimumUnwrappedAngleDegrees : float.NaN,
+            rangeValid ? maximumContiguousSegmentRangeDegrees : float.NaN,
             rangeValid ? totalAngularTravelDegrees : float.NaN,
+            rangeComplete,
+            travelComplete,
             hasStartTime,
             hasReachTime,
             hasEndTime,
@@ -437,6 +468,7 @@ public sealed class SwivelAngleSample
     public float ElbowProjectionMagnitudeMeters { get; private set; }
     public float ReferenceProjectionMagnitude { get; private set; }
     public string InvalidReason { get; private set; }
+    public int ContinuitySegmentId { get; private set; }
 
     public SwivelAngleSample(
         float timeSeconds,
@@ -446,7 +478,8 @@ public sealed class SwivelAngleSample
         float shoulderWristDistanceMeters,
         float elbowProjectionMagnitudeMeters,
         float referenceProjectionMagnitude,
-        string invalidReason)
+        string invalidReason,
+        int continuitySegmentId)
     {
         TimeSeconds = timeSeconds;
         Valid = valid;
@@ -456,6 +489,7 @@ public sealed class SwivelAngleSample
         ElbowProjectionMagnitudeMeters = elbowProjectionMagnitudeMeters;
         ReferenceProjectionMagnitude = referenceProjectionMagnitude;
         InvalidReason = invalidReason ?? string.Empty;
+        ContinuitySegmentId = continuitySegmentId;
     }
 }
 
@@ -469,6 +503,9 @@ public sealed class SwivelAngleMetrics
     public bool EndAngleValid { get; private set; }
     public int ValidSampleCount { get; private set; }
     public int InvalidSampleCount { get; private set; }
+    public int AdjacentValidPairCount { get; private set; }
+    public bool RangeComplete { get; private set; }
+    public bool TravelComplete { get; private set; }
     public float StartAngleDegrees { get; private set; }
     public float ReachAngleDegrees { get; private set; }
     public float EndAngleDegrees { get; private set; }
@@ -489,11 +526,14 @@ public sealed class SwivelAngleMetrics
         bool endAngleValid,
         int validSampleCount,
         int invalidSampleCount,
+        int adjacentValidPairCount,
         float startAngleDegrees,
         float reachAngleDegrees,
         float endAngleDegrees,
         float rangeDegrees,
         float totalAngularTravelDegrees,
+        bool rangeComplete,
+        bool travelComplete,
         bool hasStartTime,
         bool hasReachTime,
         bool hasEndTime,
@@ -508,6 +548,9 @@ public sealed class SwivelAngleMetrics
         EndAngleValid = endAngleValid;
         ValidSampleCount = validSampleCount;
         InvalidSampleCount = invalidSampleCount;
+        AdjacentValidPairCount = adjacentValidPairCount;
+        RangeComplete = rangeComplete;
+        TravelComplete = travelComplete;
         StartAngleDegrees = startAngleDegrees;
         ReachAngleDegrees = reachAngleDegrees;
         EndAngleDegrees = endAngleDegrees;

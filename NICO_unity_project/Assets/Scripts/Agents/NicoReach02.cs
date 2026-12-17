@@ -1,7 +1,9 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using System.IO;
+using UnityEngine.SceneManagement;
 using UnityEngine;
 using Unity.MLAgents;
 using Unity.MLAgents.Actuators;
@@ -183,10 +185,19 @@ public class NicoAgentReach2 : Agent
     [Tooltip("Maximum end-effector-to-target distance for the independent stable-hold success metric, in Unity world units (normally meters). Suggested starting value: 0.05 m.")]
     [SerializeField, Min(0f)] private float evaluationPositionTolerance = 0.05f;
 
-    [Tooltip("Maximum relative speed between the end effector and target for stable-hold success, in meters per second. Suggested starting value: 0.05 m/s.")]
+    [Tooltip("Maximum relative speed between the end effector and target for stable-hold success, in meters per second. The value is always measured and is enforced when Require Velocity Condition is enabled.")]
     [SerializeField, Min(0f)] private float evaluationVelocityTolerance = 0.05f;
 
-    [Tooltip("Number of consecutive Agent decisions for which both position and relative-speed tolerances must be satisfied. Suggested starting value: 20 decisions.")]
+    [Tooltip("Maximum relative acceleration between the end effector and target for stable-hold success, in meters per second squared. The value is always measured and is enforced when Require Acceleration Condition is enabled.")]
+    [SerializeField, Min(0f)] private float evaluationAccelerationTolerance = 0.5f;
+
+    [Tooltip("When enabled, relative speed must remain below Evaluation Velocity Tolerance at every one of the N consecutive Unity physics samples.")]
+    [SerializeField] private bool requireVelocityCondition = true;
+
+    [Tooltip("When enabled, relative acceleration must remain below Evaluation Acceleration Tolerance at every one of the N consecutive Unity physics samples. Disable this to ease the success condition while still logging acceleration.")]
+    [SerializeField] private bool requireAccelerationCondition = true;
+
+    [Tooltip("Required number of consecutive Unity physics (FixedUpdate) samples satisfying all enabled position, velocity and acceleration conditions.")]
     [SerializeField, Min(1)] private int evaluationHoldSteps = 20;
 
     // ---------------------------------------------------------------------
@@ -196,12 +207,6 @@ public class NicoAgentReach2 : Agent
     [Header("Reaching Smoothness Evaluation (Metrics Only)")]
     [Tooltip("Odd sample-window length for local-polynomial (Savitzky-Golay-style) velocity and jerk estimation. 9 samples is a practical starting point at 50 Hz. Must be at least 7 and will be rounded up to an odd number.")]
     [SerializeField, Min(7)] private int smoothnessDerivativeWindowSamples = 9;
-
-    [Tooltip("Movement onset is detected when speed exceeds this fraction of the peak speed for the required consecutive samples. A short window before the detected onset is retained for derivative estimation.")]
-    [SerializeField, Range(0.01f, 0.25f)] private float movementOnsetSpeedFraction = 0.05f;
-
-    [Tooltip("Number of consecutive physics samples above the movement-onset speed threshold required to confirm that movement has started.")]
-    [SerializeField, Min(1)] private int movementOnsetConfirmationSamples = 3;
 
     [Tooltip("SPARC maximum frequency cutoff in Hz. 20 Hz follows common published settings; it is automatically limited to the physics-sampling Nyquist frequency.")]
     [SerializeField, Min(0.1f)] private float sparcMaxCutoffFrequencyHz = 20f;
@@ -253,7 +258,19 @@ public class NicoAgentReach2 : Agent
     private float previousDistance;
     private float bestDistance;
     private int noProgressSteps;
-    private bool actionSizeWarningIssued;
+    private bool episodeMeasurementsStarted;
+    private Coroutine episodeSynchronizationCoroutine;
+    private bool decisionRequesterWasEnabledBeforeSynchronization;
+    private StableHoldKinematics lastStableHoldKinematics;
+    private int physicsSamplesTotalThisEpisode;
+    private int physicsSamplesMinimumThisEpisode;
+    private int physicsSamplesMaximumThisEpisode;
+    private int decisionSampleCountThisEpisode;
+    private int episodePhysicsStepCount;
+    private bool hasObservedDecisionIntervalThisEpisode;
+    private bool runAborted;
+    private string runAbortReason;
+    private bool deterministicInferenceSetupSucceeded = true;
 
     private FixedEvaluationCsvLogger fixedEvaluationCsvLogger;
     private List<Vector3> fixedEvaluationTargetPositions = new List<Vector3>();
@@ -266,17 +283,64 @@ public class NicoAgentReach2 : Agent
     // UNITY / ML-AGENTS LIFECYCLE
     // ---------------------------------------------------------------------
 
+    [Serializable]
+    private sealed class EvaluationComparisonMetadata
+    {
+        public string unityVersion;
+        public string activeScene;
+        public string activeScenePath;
+        public string platform;
+        public string agentRootTransform;
+        public string endEffectorTransform;
+        public string targetTransform;
+        public string targetRigidbodyConfiguration;
+        public string spawnVolumeTransform;
+        public string spawnVolumeBoxCollider;
+        public string targetObjectScale;
+        public string targetColliderGeometry;
+        public string initialPoseConfiguration;
+        public float spawnBoundaryMarginLocal;
+        public string decisionRequesterSettings;
+        public string behaviorType;
+        public string deterministicInference;
+        public int expectedContinuousActions;
+        public int expectedVectorObservations;
+        public string[] jointConfiguration;
+        public string[] continuationChainConfiguration;
+        public float[] stableSuccessSettings;
+        public float[] reachAndPostReachSettings;
+        public float[] rewardSettings;
+        public float[] controllerSettings;
+        public float[] physicsSettings;
+        public string implementationVersion = "research-eval-v2";
+    }
+
+    [Serializable]
+    private sealed class EvaluationRunMetadata
+    {
+        public string schemaVersion = "2.1";
+        public string runLabel;
+        public string modelIdentifier;
+        public string generatedAtUtc;
+        public int targetSeed;
+        public int requestedEpisodes;
+        public float[] targetRegionFraction;
+        public EvaluationComparisonMetadata comparison;
+        public string comparisonScope = "All comparison fields must match. Model identifier and run label may differ between checkpoints.";
+    }
+
     private void Awake()
     {
         base.Awake();
-        // BehaviorParameters hides its deterministic-inference flag in some
-        // ML-Agents versions. Set it before Agent.OnEnable/LazyInitialize creates
-        // the policy, using reflection to remain compatible across package versions.
-        if (enableFixedEvaluationMode && forceDeterministicInference)
-            TryEnableDeterministicInferenceBeforePolicyCreation();
+        // Fixed-set evaluation is fail-closed: a missing model, non-inference
+        // behavior, or unavailable deterministic-action setting cannot silently
+        // produce a benchmark dataset. Reflection keeps compatibility with the
+        // installed ML-Agents API while requiring positive validation.
+        if (enableFixedEvaluationMode)
+            deterministicInferenceSetupSucceeded = ValidateInferenceSetup(forceDeterministicInference);
     }
 
-    private void TryEnableDeterministicInferenceBeforePolicyCreation()
+    private bool ValidateInferenceSetup(bool requireDeterministic)
     {
         Component behaviorParameters = null;
         Component[] components = GetComponents<Component>();
@@ -291,64 +355,83 @@ public class NicoAgentReach2 : Agent
 
         if (behaviorParameters == null)
         {
-            Debug.LogWarning("[NicoEvaluation] Behavior Parameters component not found. Deterministic inference could not be configured automatically.");
-            return;
+            Debug.LogError("[NicoEvaluation][FATAL] Behavior Parameters component not found. Fixed evaluation is disabled.");
+            return false;
         }
 
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
         System.Type componentType = behaviorParameters.GetType();
-
         try
         {
             PropertyInfo modelProperty = componentType.GetProperty("Model", flags);
-            if (modelProperty != null && modelProperty.GetValue(behaviorParameters, null) == null)
+            if (modelProperty == null || modelProperty.GetValue(behaviorParameters, null) == null)
             {
-                Debug.LogError("[NicoEvaluation] Behavior Parameters has no ONNX Model assigned. Assign the trained model before evaluation.");
+                Debug.LogError("[NicoEvaluation][FATAL] No ONNX model is assigned to Behavior Parameters. Fixed evaluation is disabled.");
+                return false;
             }
 
             PropertyInfo behaviorTypeProperty = componentType.GetProperty("BehaviorType", flags);
-            if (behaviorTypeProperty != null)
+            if (behaviorTypeProperty == null)
             {
-                object behaviorType = behaviorTypeProperty.GetValue(behaviorParameters, null);
-                if (behaviorType != null && !string.Equals(behaviorType.ToString(), "InferenceOnly", StringComparison.OrdinalIgnoreCase))
-                {
-                    Debug.LogWarning(
-                        "[NicoEvaluation] Behavior Type is '" + behaviorType + "'. Set it to 'Inference Only' for a post-training benchmark.");
-                }
+                Debug.LogError("[NicoEvaluation][FATAL] Cannot inspect Behavior Parameters.BehaviorType. Fixed evaluation is disabled.");
+                return false;
+            }
+
+            object behaviorType = behaviorTypeProperty.GetValue(behaviorParameters, null);
+            if (behaviorType == null || !string.Equals(behaviorType.ToString(), "InferenceOnly", StringComparison.OrdinalIgnoreCase))
+            {
+                Debug.LogError("[NicoEvaluation][FATAL] Behavior Type must be InferenceOnly; actual value='" + behaviorType + "'. Fixed evaluation is disabled.");
+                return false;
+            }
+
+            if (!requireDeterministic)
+            {
+                Debug.LogWarning("[NicoEvaluation] Deterministic inference was explicitly disabled in the Inspector. Results are not guaranteed to be deterministic.");
+                return true;
             }
 
             PropertyInfo deterministicProperty = componentType.GetProperty("DeterministicInference", flags);
-            if (deterministicProperty != null &&
-                deterministicProperty.PropertyType == typeof(bool) &&
-                deterministicProperty.CanWrite)
+            if (deterministicProperty != null && deterministicProperty.PropertyType == typeof(bool) && deterministicProperty.CanWrite)
             {
                 deterministicProperty.SetValue(behaviorParameters, true, null);
-                Debug.Log("[NicoEvaluation] Deterministic inference enabled through BehaviorParameters.DeterministicInference.");
-                return;
+                object verified = deterministicProperty.GetValue(behaviorParameters, null);
+                if (verified is bool && (bool)verified)
+                {
+                    Debug.Log("[NicoEvaluation] Deterministic inference enabled and verified through BehaviorParameters.DeterministicInference.");
+                    return true;
+                }
             }
 
             FieldInfo deterministicField = componentType.GetField("m_DeterministicInference", flags);
             if (deterministicField != null && deterministicField.FieldType == typeof(bool))
             {
                 deterministicField.SetValue(behaviorParameters, true);
-                Debug.Log("[NicoEvaluation] Deterministic inference enabled through the serialized BehaviorParameters field.");
-                return;
+                if ((bool)deterministicField.GetValue(behaviorParameters))
+                {
+                    Debug.Log("[NicoEvaluation] Deterministic inference enabled and verified through the serialized BehaviorParameters field.");
+                    return true;
+                }
             }
-        }
-        catch (System.Exception exception)
-        {
-            Debug.LogWarning("[NicoEvaluation] Could not set deterministic inference automatically: " + exception.Message);
-            return;
-        }
 
-        Debug.LogWarning(
-            "[NicoEvaluation] This installed ML-Agents version does not expose a recognized deterministic-inference setting. " +
-            "The evaluation target sequence is still deterministic, but action selection may not be. Check your ML-Agents version.");
+            Debug.LogError("[NicoEvaluation][FATAL] Installed ML-Agents version exposes no recognized deterministic-inference setting. Fixed evaluation is disabled rather than producing potentially stochastic results.");
+            return false;
+        }
+        catch (Exception exception)
+        {
+            Debug.LogError("[NicoEvaluation][FATAL] Inference validation failed: " + exception);
+            return false;
+        }
     }
 
     public override void Initialize()
     {
         base.Initialize();
+
+        if (enableFixedEvaluationMode && !deterministicInferenceSetupSucceeded)
+        {
+            enabled = false;
+            return;
+        }
 
         // Initialize runtime values from Inspector fallbacks. OnEpisodeBegin()
         // replaces them with trainer-supplied EnvironmentParameters when present.
@@ -430,12 +513,13 @@ public class NicoAgentReach2 : Agent
             target,
             evaluationPositionTolerance,
             evaluationVelocityTolerance,
-            evaluationHoldSteps);
+            evaluationAccelerationTolerance,
+            evaluationHoldSteps,
+            requireVelocityCondition,
+            requireAccelerationCondition);
 
         reachingSmoothnessEvaluator = new ReachingSmoothnessEvaluator(
             smoothnessDerivativeWindowSamples,
-            movementOnsetSpeedFraction,
-            movementOnsetConfirmationSamples,
             sparcMaxCutoffFrequencyHz,
             sparcAmplitudeThreshold);
 
@@ -465,13 +549,29 @@ public class NicoAgentReach2 : Agent
                 Mathf.Max(1, fixedEvaluationEpisodeCount),
                 fixedEvaluationSeed);
 
-            if (writeFixedEvaluationCsv)
+            if (!writeFixedEvaluationCsv)
             {
-                fixedEvaluationCsvLogger = new FixedEvaluationCsvLogger(
-                    fixedEvaluationRunLabel,
-                    fixedEvaluationSeed,
-                    Mathf.Max(1, fixedEvaluationEpisodeCount),
-                    jointController.AllTrackedJoints);
+                Debug.LogWarning(
+                    "[NicoEvaluation] Write Fixed Evaluation CSV is disabled in the Inspector, " +
+                    "but fixed evaluation now requires durable output. CSV logging will be enabled for this run.");
+            }
+
+            fixedEvaluationCsvLogger = new FixedEvaluationCsvLogger(
+                fixedEvaluationRunLabel,
+                fixedEvaluationSeed,
+                Mathf.Max(1, fixedEvaluationEpisodeCount),
+                jointController.AllTrackedJoints);
+
+            if (!fixedEvaluationCsvLogger.IsHealthy)
+            {
+                AbortAgentRun("Required evaluation CSV files could not be initialized: " + fixedEvaluationCsvLogger.FailureMessage);
+                return;
+            }
+
+            if (!fixedEvaluationCsvLogger.WriteRunMetadata(BuildFixedEvaluationMetadataJson()))
+            {
+                AbortAgentRun("Could not write evaluation metadata: " + fixedEvaluationCsvLogger.FailureMessage);
+                return;
             }
 
             Debug.Log(
@@ -555,8 +655,341 @@ public class NicoAgentReach2 : Agent
         }
     }
 
+    private string BuildFixedEvaluationMetadataJson()
+    {
+        BoxCollider spawnBox = targetSpawnVolume != null ? targetSpawnVolume.GetComponent<BoxCollider>() : null;
+        BoxCollider targetBox = target != null ? target.GetComponent<BoxCollider>() : null;
+
+        string behaviorType = "Unknown";
+        string modelIdentifier = "Unknown";
+        string deterministicSetting = forceDeterministicInference ? "RequestedTrue" : "ExplicitlyDisabled";
+        foreach (Component component in GetComponents<Component>())
+        {
+            if (component == null || component.GetType().Name != "BehaviorParameters")
+                continue;
+
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            System.Type type = component.GetType();
+            PropertyInfo behaviorProperty = type.GetProperty("BehaviorType", flags);
+            if (behaviorProperty != null)
+            {
+                object value = behaviorProperty.GetValue(component, null);
+                behaviorType = value != null ? value.ToString() : "Null";
+            }
+
+            PropertyInfo modelProperty = type.GetProperty("Model", flags);
+            if (modelProperty != null)
+            {
+                object value = modelProperty.GetValue(component, null);
+                UnityEngine.Object modelObject = value as UnityEngine.Object;
+                modelIdentifier = modelObject != null
+                    ? modelObject.name + " (" + modelObject.GetType().FullName + ")"
+                    : (value != null ? value.ToString() : "Null");
+            }
+
+            PropertyInfo deterministicProperty = type.GetProperty("DeterministicInference", flags);
+            if (deterministicProperty != null)
+            {
+                object value = deterministicProperty.GetValue(component, null);
+                deterministicSetting = value != null ? value.ToString() : "Null";
+            }
+            else
+            {
+                FieldInfo deterministicField = type.GetField("m_DeterministicInference", flags);
+                if (deterministicField != null)
+                    deterministicSetting = deterministicField.GetValue(component).ToString();
+            }
+            break;
+        }
+
+        List<string> jointEntries = new List<string>();
+        foreach (ArticulationBody joint in jointController.AllTrackedJoints)
+        {
+            if (joint == null)
+                continue;
+            bool isFixed = jointController.TryGetFixedTarget(joint, out float fixedTarget);
+            ArticulationDrive drive = joint.xDrive;
+            jointEntries.Add(string.Join("|",
+                joint.name,
+                isFixed ? "Fixed" : "NN",
+                isFixed ? FormatMetadataFloat(fixedTarget) : string.Empty,
+                joint.jointType.ToString(),
+                joint.dofCount.ToString(),
+                FormatMetadataFloat(drive.lowerLimit),
+                FormatMetadataFloat(drive.upperLimit),
+                FormatMetadataFloat(drive.target),
+                FormatMetadataFloat(drive.stiffness),
+                FormatMetadataFloat(drive.damping),
+                FormatMetadataFloat(drive.forceLimit),
+                FormatVector3(joint.transform.localPosition),
+                FormatVector3(joint.transform.localEulerAngles),
+                FormatVector3(joint.transform.lossyScale),
+                joint.tag,
+                GetTransformPath(joint.transform)));
+        }
+
+        EvaluationComparisonMetadata comparison = new EvaluationComparisonMetadata
+        {
+            unityVersion = Application.unityVersion,
+            activeScene = SceneManager.GetActiveScene().name,
+            activeScenePath = SceneManager.GetActiveScene().path,
+            platform = Application.platform.ToString(),
+            agentRootTransform = GetTransformPath(transform),
+            endEffectorTransform = GetTransformPath(rightHandEffector.transform),
+            targetTransform = GetTransformPath(target.transform),
+            targetRigidbodyConfiguration = DescribeTargetRigidbodyConfiguration(target),
+            spawnVolumeTransform = targetSpawnVolume != null
+                ? FormatVector3(targetSpawnVolume.transform.position) + ";" +
+                  FormatVector3(targetSpawnVolume.transform.eulerAngles) + ";" +
+                  FormatVector3(targetSpawnVolume.transform.lossyScale)
+                : "Missing",
+            spawnVolumeBoxCollider = spawnBox != null
+                ? FormatVector3(spawnBox.center) + ";" + FormatVector3(spawnBox.size)
+                : "Missing",
+            targetObjectScale = target != null ? FormatVector3(target.transform.lossyScale) : "Missing",
+            targetColliderGeometry = targetBox != null
+                ? FormatVector3(targetBox.center) + ";" + FormatVector3(targetBox.size) + ";" + targetBox.isTrigger
+                : "Missing",
+            initialPoseConfiguration = (loadInitialJointPoseFromFile ? "Enabled:" : "Disabled:") + initialJointPoseFileName,
+            spawnBoundaryMarginLocal = spawnBoundaryMarginLocal,
+            decisionRequesterSettings = GetDecisionRequesterSettings(),
+            behaviorType = behaviorType,
+            deterministicInference = deterministicSetting,
+            expectedContinuousActions = jointController.NNControlledJoints.Count,
+            expectedVectorObservations = 2 * jointController.RightHandJoints.Count + 3 + (includePostReachPhaseObservation ? 1 : 0),
+            jointConfiguration = jointEntries.ToArray(),
+            continuationChainConfiguration = jointController.GetContinuationConfigurationDescriptions().ToArray(),
+            stableSuccessSettings = new float[]
+            {
+                evaluationPositionTolerance, evaluationVelocityTolerance, evaluationAccelerationTolerance,
+                evaluationHoldSteps, requireVelocityCondition ? 1f : 0f, requireAccelerationCondition ? 1f : 0f
+            },
+            reachAndPostReachSettings = new float[]
+            { reachDistance, maxEpisodeSteps, postReachSteps, noProgressStepsToEndEpisode, noProgressEpsilon },
+            rewardSettings = new float[]
+            { progressWeight, distancePenaltyWeight, reachBonus, smoothnessWeight, movementWeight,
+                jointMotionPenaltyWeight, postReachDistancePenaltyWeight, applyJointMotionPenaltyOnlyAfterReach ? 1f : 0f },
+            controllerSettings = new float[]
+            { effectiveActionChangeMagnitude, effectiveMaxAccumulatedChange },
+            physicsSettings = new float[]
+            {
+                Time.fixedDeltaTime, Time.timeScale, Time.maximumDeltaTime,
+                Physics.gravity.x, Physics.gravity.y, Physics.gravity.z,
+                Physics.defaultSolverIterations, Physics.defaultSolverVelocityIterations,
+                Physics.defaultContactOffset
+            }
+        };
+
+        EvaluationRunMetadata metadata = new EvaluationRunMetadata
+        {
+            runLabel = fixedEvaluationRunLabel,
+            modelIdentifier = modelIdentifier,
+            generatedAtUtc = DateTime.UtcNow.ToString("o"),
+            targetSeed = fixedEvaluationSeed,
+            requestedEpisodes = Mathf.Max(1, fixedEvaluationEpisodeCount),
+            targetRegionFraction = new float[]
+            { fixedEvaluationRegionFraction.x, fixedEvaluationRegionFraction.y, fixedEvaluationRegionFraction.z },
+            comparison = comparison
+        };
+
+        return JsonUtility.ToJson(metadata, true);
+    }
+
+    private static string DescribeTargetRigidbodyConfiguration(GameObject targetObject)
+    {
+        if (targetObject == null)
+            return "Missing";
+        Rigidbody body = targetObject.GetComponentInParent<Rigidbody>();
+        if (body == null)
+            return "NoRigidbody";
+        return string.Join("|",
+            "Rigidbody",
+            "isKinematic=" + body.isKinematic,
+            "useGravity=" + body.useGravity,
+            "constraints=" + body.constraints,
+            "collisionDetection=" + body.collisionDetectionMode);
+    }
+
+    private string GetDecisionRequesterSettings()
+    {
+        Component requester = GetComponent<DecisionRequester>();
+        if (requester == null)
+            return "Missing";
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        System.Type type = requester.GetType();
+        List<string> values = new List<string>();
+        foreach (string memberName in new[] { "DecisionPeriod", "TakeActionsBetweenDecisions" })
+        {
+            PropertyInfo property = type.GetProperty(memberName, flags);
+            if (property != null)
+            {
+                values.Add(memberName + "=" + property.GetValue(requester, null));
+                continue;
+            }
+            FieldInfo field = type.GetField(memberName, flags);
+            if (field != null)
+                values.Add(memberName + "=" + field.GetValue(requester));
+        }
+        return values.Count > 0 ? string.Join(";", values) : "UnavailableInInstalledVersion";
+    }
+
+    private static string GetTransformPath(Transform value)
+    {
+        if (value == null)
+            return string.Empty;
+        string path = value.name;
+        while (value.parent != null)
+        {
+            value = value.parent;
+            path = value.name + "/" + path;
+        }
+        return path;
+    }
+
+    private static string FormatMetadataFloat(float value)
+    {
+        return value.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    private static string FormatVector3(Vector3 value)
+    {
+        return FormatMetadataFloat(value.x) + "," + FormatMetadataFloat(value.y) + "," + FormatMetadataFloat(value.z);
+    }
+
+    private void AbortAgentRun(string reason)
+    {
+        if (runAborted)
+            return;
+
+        runAborted = true;
+        runAbortReason = string.IsNullOrEmpty(reason) ? "Unspecified evaluation failure." : reason;
+        fixedEvaluationRunComplete = true;
+        Debug.LogError("[NicoAgentReach][FATAL] RUN ABORTED. " + runAbortReason);
+
+        if (episodeSynchronizationCoroutine != null)
+        {
+            StopCoroutine(episodeSynchronizationCoroutine);
+            episodeSynchronizationCoroutine = null;
+        }
+
+        if (fixedEvaluationCsvLogger != null)
+        {
+            fixedEvaluationCsvLogger.AbortRun(runAbortReason, fixedEvaluationEpisodesCompleted);
+        }
+        else if (enableFixedEvaluationMode)
+        {
+            // Startup validation can fail before the CSV logger exists (for
+            // example, a missing ONNX model or unsupported inference mode).
+            // Persist a failure marker independently so the failed attempt is
+            // still visible outside the Unity Console.
+            WriteStartupFailureMarker(runAbortReason);
+        }
+
+        DecisionRequester requester = GetComponent<DecisionRequester>();
+        if (requester != null)
+            requester.enabled = false;
+        enabled = false;
+    }
+
+    private void WriteStartupFailureMarker(string reason)
+    {
+        try
+        {
+            string outputDirectory = Path.GetFullPath(
+                Path.Combine(Application.dataPath, "..", "NicoEvaluationResults"));
+            Directory.CreateDirectory(outputDirectory);
+
+            string runLabel = string.IsNullOrWhiteSpace(fixedEvaluationRunLabel)
+                ? "NICO_evaluation"
+                : fixedEvaluationRunLabel;
+            foreach (char invalidCharacter in Path.GetInvalidFileNameChars())
+                runLabel = runLabel.Replace(invalidCharacter, '_');
+
+            string markerName = "NicoEvalFailure_" + runLabel + "_" +
+                DateTime.UtcNow.ToString("yyyyMMdd_HHmmss_fff", System.Globalization.CultureInfo.InvariantCulture) +
+                ".txt";
+            string markerPath = Path.Combine(outputDirectory, markerName);
+            File.WriteAllText(
+                markerPath,
+                "RUN INVALIDATED BEFORE LOGGER INITIALIZATION\n" +
+                DateTime.UtcNow.ToString("o", System.Globalization.CultureInfo.InvariantCulture) + "\n" +
+                "Failure: " + (reason ?? "Unspecified startup failure.") + "\n");
+            Debug.LogError("[NicoAgentReach][FATAL] Startup failure marker: " + markerPath);
+        }
+        catch (Exception exception)
+        {
+            Debug.LogError(
+                "[NicoAgentReach][FATAL] Could not persist startup failure marker: " + exception);
+        }
+    }
+
+    private void BeginSynchronizedEpisodeMeasurements()
+    {
+        if (episodeMeasurementsStarted)
+            return;
+
+        // Called by the post-reset synchronization barrier after a complete
+        // physics cycle. Every evaluator is seeded from the reflected articulation
+        // pose, so reset teleports cannot be mistaken for movement.
+        Vector3 synchronizedPosition = rightHandEffector.transform.position;
+        float synchronizedDistance = Vector3.Distance(synchronizedPosition, target.transform.position);
+        currentEvaluationTargetWorldPosition = target.transform.position;
+        currentEvaluationInitialDistance = synchronizedDistance;
+        previousDistance = synchronizedDistance;
+        bestDistance = synchronizedDistance;
+
+        stableHoldEvaluator.Reset();
+        lastStableHoldKinematics = new StableHoldKinematics(false, float.NaN, false, float.NaN, 0f);
+        reachingSmoothnessEvaluator.Begin(synchronizedPosition, Time.fixedTime, Time.fixedDeltaTime);
+
+        jointController.ResetPhysicalMovementPenaltyBaseline();
+        physicsSamplesTotalThisEpisode = 0;
+        physicsSamplesMinimumThisEpisode = int.MaxValue;
+        physicsSamplesMaximumThisEpisode = 0;
+        decisionSampleCountThisEpisode = 0;
+        hasObservedDecisionIntervalThisEpisode = false;
+
+        if (enableFixedEvaluationMode)
+        {
+            jointMovementEvaluator.Begin(jointController.AllTrackedJoints);
+            if (swivelAngleEvaluator != null)
+                swivelAngleEvaluator.Begin(Time.fixedTime);
+            if (fixedEvaluationCsvLogger != null)
+            {
+                fixedEvaluationCsvLogger.BeginJointCommandProfileEpisode();
+                fixedEvaluationCsvLogger.RecordJointCommandSample(
+                    0, false, 0, jointController, effectiveMaxAccumulatedChange);
+            }
+        }
+
+        episodePhysicsStepCount = 0;
+        episodeMeasurementsStarted = true;
+    }
+
     private void FixedUpdate()
     {
+        // The reward tracker samples every physics step. The first synchronized
+        // Agent decision clears this reset-phase baseline before any control penalty
+        // is consumed, so no previous episode contributes to the next one.
+        if (jointController != null)
+            jointController.SamplePhysicalJointMotionForReward();
+
+        if (!episodeMeasurementsStarted)
+            return;
+
+        // The stable-hold criterion is evaluated at Unity physics frequency.
+        // N therefore means N consecutive FixedUpdate samples, independent of
+        // the Agent decision period.
+        episodePhysicsStepCount++;
+        if (stableHoldEvaluator != null && rightHandEffector != null && target != null)
+        {
+            lastStableHoldKinematics = stableHoldEvaluator.SampleKinematics();
+            float stableDistance = Vector3.Distance(
+                rightHandEffector.transform.position, target.transform.position);
+            stableHoldEvaluator.Update(
+                stableDistance, lastStableHoldKinematics, episodePhysicsStepCount);
+        }
+
         if (reachingSmoothnessEvaluator != null && rightHandEffector != null)
         {
             reachingSmoothnessEvaluator.SamplePhysicsStep(
@@ -564,11 +997,6 @@ public class NicoAgentReach2 : Agent
                 Time.fixedTime,
                 Time.fixedDeltaTime);
         }
-
-        // The reward tracker samples every physics step so brief joint oscillations
-        // do not disappear between less frequent Agent decisions.
-        if (jointController != null)
-            jointController.SamplePhysicalJointMotionForReward();
 
         if (enableFixedEvaluationMode && jointMovementEvaluator != null)
             jointMovementEvaluator.SamplePhysicsStep();
@@ -663,28 +1091,45 @@ public class NicoAgentReach2 : Agent
     {
         episodeSteps = 0;
         noProgressSteps = 0;
-        actionSizeWarningIssued = false;
         hasReachedTarget = false;
         postReachStepsElapsed = 0;
+        episodeMeasurementsStarted = false;
+        episodePhysicsStepCount = 0;
+        lastStableHoldKinematics = new StableHoldKinematics(false, float.NaN, false, float.NaN, 0f);
+        currentEvaluationInitialDistance = float.NaN;
+        currentEvaluationTargetWorldPosition = Vector3.zero;
 
-        if (fixedEvaluationRunComplete)
+        if (fixedEvaluationRunComplete || runAborted)
             return;
 
-        // Read controller settings at every episode reset. This is the canonical
-        // ML-Agents pattern and also permits YAML curriculum/randomization to
-        // change either value between episodes. When a key is absent, the
-        // corresponding Inspector field remains the fallback.
+        if (episodeSynchronizationCoroutine != null)
+        {
+            StopCoroutine(episodeSynchronizationCoroutine);
+            episodeSynchronizationCoroutine = null;
+        }
+
+        // Pause decision requests while the reset articulation is advanced through
+        // a physics tick. This avoids treating a pre-simulation Transform pose as
+        // the next episode's initial state.
+        DecisionRequester synchronizationRequester = GetComponent<DecisionRequester>();
+        decisionRequesterWasEnabledBeforeSynchronization =
+            synchronizationRequester != null && synchronizationRequester.enabled;
+        if (synchronizationRequester != null)
+            synchronizationRequester.enabled = false;
+
+        // Read trainer-supplied action parameters before the new episode starts.
         RefreshActionControlParametersFromEnvironment();
 
-        // Training uses the currently unlocked curriculum region. Fixed evaluation
-        // bypasses curriculum and samples from the same full configured region on
-        // every run, using the evaluation-specific seed initialized above.
         if (enableFixedEvaluationMode)
         {
-            int targetIndex = Mathf.Clamp(
-                fixedEvaluationEpisodesCompleted,
-                0,
-                fixedEvaluationTargetPositions.Count - 1);
+            if (fixedEvaluationTargetPositions == null || fixedEvaluationTargetPositions.Count == 0 ||
+                fixedEvaluationEpisodesCompleted >= fixedEvaluationTargetPositions.Count)
+            {
+                AbortAgentRun("Fixed evaluation target sequence is empty or exhausted before the requested episode count.");
+                return;
+            }
+
+            int targetIndex = fixedEvaluationEpisodesCompleted;
             target.transform.position = fixedEvaluationTargetPositions[targetIndex];
         }
         else
@@ -693,38 +1138,64 @@ public class NicoAgentReach2 : Agent
                 curriculumManager.CurrentRegionFraction);
         }
 
-        // Reset configured fixed joints and NN-controlled joints to their episode poses.
+        // Reset all controlled joints and clear physical-motion history. Evaluators
+        // are started only after the synchronization coroutine has crossed a full
+        // physics cycle and the reset pose is visible to the transforms.
         jointController.ResetEpisodeJoints();
+        ResetTargetMotionForEpisode();
+        Physics.SyncTransforms();
         jointController.ResetPhysicalMovementPenaltyBaseline();
-        if (enableFixedEvaluationMode)
-        {
-            jointMovementEvaluator.Begin(jointController.AllTrackedJoints);
-            if (swivelAngleEvaluator != null)
-                swivelAngleEvaluator.Begin();
-            if (fixedEvaluationCsvLogger != null)
-            {
-                fixedEvaluationCsvLogger.BeginJointCommandProfileEpisode();
-                fixedEvaluationCsvLogger.RecordJointCommandSample(
-                    0, false, 0, jointController, effectiveMaxAccumulatedChange);
-            }
-        }
 
         currentEvaluationTargetWorldPosition = target.transform.position;
-        currentEvaluationInitialDistance = Vector3.Distance(
-            rightHandEffector.transform.position,
-            target.transform.position);
+        previousDistance = 0f;
+        bestDistance = float.PositiveInfinity;
 
-        // Initialize evaluation histories after all episode resets, so teleporting
-        // the hand into its starting pose is not counted as movement.
-        stableHoldEvaluator.Reset();
-        reachingSmoothnessEvaluator.Begin(
-            rightHandEffector.transform.position,
-            Time.fixedTime,
-            Time.fixedDeltaTime);
+        episodeSynchronizationCoroutine = StartCoroutine(SynchronizeEpisodeAfterPhysicsReset());
+    }
 
-        previousDistance = Vector3.Distance(
-            rightHandEffector.transform.position, target.transform.position);
-        bestDistance = previousDistance;
+    private void ResetTargetMotionForEpisode()
+    {
+        if (target == null)
+            return;
+
+        Rigidbody body = target.GetComponentInParent<Rigidbody>();
+        if (body == null)
+            return;
+
+        // Unity versions expose the linear velocity property under different
+        // names. Reflection allows this source to work with both older `velocity`
+        // and newer `linearVelocity` APIs without a package-version compile branch.
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public;
+        PropertyInfo linearVelocity = body.GetType().GetProperty("linearVelocity", flags);
+        if (linearVelocity == null || !linearVelocity.CanWrite || linearVelocity.PropertyType != typeof(Vector3))
+            linearVelocity = body.GetType().GetProperty("velocity", flags);
+        if (linearVelocity != null && linearVelocity.CanWrite && linearVelocity.PropertyType == typeof(Vector3))
+            linearVelocity.SetValue(body, Vector3.zero, null);
+
+        PropertyInfo angularVelocity = body.GetType().GetProperty("angularVelocity", flags);
+        if (angularVelocity != null && angularVelocity.CanWrite && angularVelocity.PropertyType == typeof(Vector3))
+            angularVelocity.SetValue(body, Vector3.zero, null);
+
+        body.Sleep();
+    }
+
+    private IEnumerator SynchronizeEpisodeAfterPhysicsReset()
+    {
+        // Wait until at least one complete fixed-step/physics cycle has passed,
+        // then resume in the following frame after transforms have synchronized.
+        yield return new WaitForFixedUpdate();
+        yield return null;
+
+        if (runAborted || fixedEvaluationRunComplete || !isActiveAndEnabled)
+            yield break;
+
+        BeginSynchronizedEpisodeMeasurements();
+
+        DecisionRequester requester = GetComponent<DecisionRequester>();
+        if (requester != null && decisionRequesterWasEnabledBeforeSynchronization)
+            requester.enabled = true;
+
+        episodeSynchronizationCoroutine = null;
     }
 
     public override void CollectObservations(VectorSensor sensor)
@@ -754,41 +1225,61 @@ public class NicoAgentReach2 : Agent
 
     public override void OnActionReceived(ActionBuffers actions)
     {
+        if (runAborted || fixedEvaluationRunComplete)
+            return;
+
+        int expectedActions = jointController.NNControlledJoints.Count;
+        int availableActions = actions.ContinuousActions.Length;
+        if (availableActions != expectedActions)
+        {
+            AbortAgentRun(
+                "Continuous-action dimension mismatch: Behavior Parameters supplied " + availableActions +
+                " actions, but the initialized controller requires exactly " + expectedActions +
+                ". No actions were applied and the run is invalid.");
+            return;
+        }
+
+        // Actions are ignored until the reset synchronization coroutine has
+        // advanced the articulation through a full physics cycle and seeded every
+        // per-episode evaluator. No reward or metric consumes pre-sync samples.
+        if (!episodeMeasurementsStarted)
+            return;
+
         episodeSteps++;
 
-        // Measure the physical motion achieved since the previous Agent decision.
-        // This is distinct from CurrentJointChanges, which is an internal command
-        // state rather than a measurement of the robot's actual joint movement.
+        // Measure physical movement and the number of physics samples accumulated
+        // since the previous Agent decision. The first decision has no preceding
+        // within-episode interval and is excluded from timing aggregates.
         float normalizedPhysicalJointMovement =
-            jointController.ConsumeNormalizedPhysicalMovementSinceLastDecision();
+            jointController.ConsumeNormalizedPhysicalMovementSinceLastDecision(out int physicsSampleCount);
         float physicalJointMotionPenalty =
             (!applyJointMotionPenaltyOnlyAfterReach || hasReachedTarget)
                 ? -jointMotionPenaltyWeight * normalizedPhysicalJointMovement
                 : 0f;
 
-        int availableActions = actions.ContinuousActions.Length;
-        if (availableActions != jointController.NNControlledJoints.Count && !actionSizeWarningIssued)
+        if (hasObservedDecisionIntervalThisEpisode)
         {
-            Debug.LogError(
-                $"NicoAgentReach: Behavior Parameters provides {availableActions} continuous actions, " +
-                $"but {jointController.NNControlledJoints.Count} joints are marked for NN control. Set Continuous Actions " +
-                $"to {jointController.NNControlledJoints.Count}.");
-            actionSizeWarningIssued = true;
+            physicsSamplesTotalThisEpisode += physicsSampleCount;
+            physicsSamplesMinimumThisEpisode = Mathf.Min(physicsSamplesMinimumThisEpisode, physicsSampleCount);
+            physicsSamplesMaximumThisEpisode = Mathf.Max(physicsSamplesMaximumThisEpisode, physicsSampleCount);
+            decisionSampleCountThisEpisode++;
+        }
+        else
+        {
+            hasObservedDecisionIntervalThisEpisode = true;
         }
 
         float smoothnessSum = 0f;
         float movementSum = 0f;
         int controlledJointCount = 0;
-        int actionCount = Mathf.Min(availableActions, jointController.NNControlledJoints.Count);
 
-        // The NN continues controlling every non-fixed joint both before and
-        // after reaching the target. No joints are frozen in the post-reach phase.
-        for (int i = 0; i < actionCount; i++)
+        // A dimension mismatch has already aborted the run, so every expected
+        // action is consumed. There is deliberately no Mathf.Min truncation.
+        for (int i = 0; i < expectedActions; i++)
         {
             ArticulationBody joint = jointController.NNControlledJoints[i];
             float action = Mathf.Clamp(actions.ContinuousActions[i], -1f, 1f);
 
-            // Incremental controller: NN output changes a bounded target-step command.
             float previousChange = jointController.CurrentJointChanges[joint];
             jointController.CurrentJointChanges[joint] = Mathf.Clamp(
                 previousChange + action * effectiveActionChangeMagnitude,
@@ -799,7 +1290,6 @@ public class NicoAgentReach2 : Agent
                 joint.xDrive.target + jointController.CurrentJointChanges[joint],
                 joint.xDrive.lowerLimit,
                 joint.xDrive.upperLimit);
-
             jointController.SetJointTarget(joint, newTarget);
 
             float normalizer = Mathf.Max(effectiveMaxAccumulatedChange, 0.0001f);
@@ -814,11 +1304,6 @@ public class NicoAgentReach2 : Agent
 
         float distance = Vector3.Distance(
             rightHandEffector.transform.position, target.transform.position);
-        float relativeSpeed = stableHoldEvaluator.CalculateRelativeEffectorSpeed();
-
-        // Independent evaluation. It never contributes to AddReward().
-        stableHoldEvaluator.Update(distance, relativeSpeed, episodeSteps);
-
         float progressReward = 0f;
         float proximityPenalty;
         float successReward = 0f;
@@ -830,22 +1315,21 @@ public class NicoAgentReach2 : Agent
 
             if (distance <= reachDistance)
             {
-                // Reaching smoothness ends at the first reach event. Stabilization
-                // is evaluated separately by StableHoldEvaluator.
                 reachingSmoothnessEvaluator.StopSampling(
                     true,
                     rightHandEffector.transform.position,
                     Time.fixedTime);
                 hasReachedTarget = true;
                 postReachStepsElapsed = 0;
-                jointMovementEvaluator.BeginPostReachPhase();
+                if (enableFixedEvaluationMode && jointMovementEvaluator != null)
+                    jointMovementEvaluator.BeginPostReachPhase();
                 if (swivelAngleEvaluator != null)
                     swivelAngleEvaluator.MarkReached(Time.fixedTime);
                 successReward = reachBonus;
 
                 Debug.Log(
-                    $"[NicoAgentReach] Target reached. Continuing NN control for " +
-                    $"{postReachSteps} additional decisions.");
+                    $"[NicoAgentReach] First reach event at decision {episodeSteps}. Continuing NN control for " +
+                    postReachSteps + " additional decisions.");
             }
         }
         else
@@ -854,16 +1338,11 @@ public class NicoAgentReach2 : Agent
             postReachStepsElapsed++;
         }
 
-        // Reward calculation is unchanged by the evaluation modules.
         AddReward(
             progressReward + proximityPenalty + successReward +
             smoothnessPenalty + movementPenalty + physicalJointMotionPenalty);
-
         previousDistance = distance;
 
-        // Record the incremental controller state after every Agent decision.
-        // The logger later maps the reaching segment to [0,1] and the post-reach
-        // stabilization segment to (1,2], with x=1 at the first reach event.
         if (enableFixedEvaluationMode && fixedEvaluationCsvLogger != null)
         {
             fixedEvaluationCsvLogger.RecordJointCommandSample(
@@ -878,14 +1357,15 @@ public class NicoAgentReach2 : Agent
         {
             if (postReachSteps <= 0)
             {
-                FinishEpisode(true);
+                FinishEpisode(distance <= reachDistance);
                 return;
             }
 
             if (postReachStepsElapsed >= postReachSteps)
             {
-                bool heldNearTarget = distance <= reachDistance;
-                FinishEpisode(heldNearTarget);
+                // Terminal proximity is an endpoint metric only. Stable-hold success
+                // is reported independently and is not substituted by this value.
+                FinishEpisode(distance <= reachDistance);
                 return;
             }
         }
@@ -908,8 +1388,6 @@ public class NicoAgentReach2 : Agent
             }
         }
 
-        // maxEpisodeSteps is the maximum time allowed to reach the target.
-        // Once reached, the full post-reach interval is allowed even near timeout.
         if (!hasReachedTarget && episodeSteps >= maxEpisodeSteps)
         {
             FinishEpisode(false);
@@ -928,19 +1406,26 @@ public class NicoAgentReach2 : Agent
     // EPISODE COMPLETION AND REPORTING
     // ---------------------------------------------------------------------
 
-    private void FinishEpisode(bool curriculumSuccess)
+    private void FinishEpisode(bool terminalProximityAtEpisodeEnd)
     {
+        if (!episodeMeasurementsStarted)
+        {
+            AbortAgentRun("Episode ended before synchronized measurements were initialized.");
+            return;
+        }
+
         // Stop an incomplete reaching trajectory without marking it as reached.
         reachingSmoothnessEvaluator.StopSampling(
-            false,
+            hasReachedTarget,
             rightHandEffector.transform.position,
             Time.fixedTime);
 
         ReachingSmoothnessMetrics smoothnessMetrics = reachingSmoothnessEvaluator.CalculateMetrics();
-        StableHoldMetrics stableHoldMetrics = stableHoldEvaluator.GetMetrics();
+        StableHoldMetrics stableHoldMetrics = stableHoldEvaluator.GetMetrics(lastStableHoldKinematics);
         List<JointMovementMetric> jointMovementMetrics = null;
         SwivelAngleMetrics swivelMetrics = null;
         List<SwivelAngleSample> swivelSamples = null;
+
         if (enableFixedEvaluationMode)
         {
             jointMovementEvaluator.StopSampling();
@@ -953,19 +1438,37 @@ public class NicoAgentReach2 : Agent
                 swivelSamples = swivelAngleEvaluator.GetSamples();
             }
         }
-        EvaluationMetricsReporter.ReportEpisode(stableHoldMetrics, smoothnessMetrics);
+
+        float averagePhysicsSamples = decisionSampleCountThisEpisode > 0
+            ? physicsSamplesTotalThisEpisode / (float)decisionSampleCountThisEpisode
+            : float.NaN;
+        EvaluationMetricsReporter.ReportEpisode(
+            stableHoldMetrics, smoothnessMetrics, terminalProximityAtEpisodeEnd, averagePhysicsSamples);
 
         if (enableFixedEvaluationMode)
         {
+            if (fixedEvaluationCsvLogger == null)
+            {
+                AbortAgentRun("Fixed evaluation logger is unavailable at episode completion; results cannot be certified.");
+                return;
+            }
+
             int episodeNumber = fixedEvaluationEpisodesCompleted + 1;
             if (fixedEvaluationCsvLogger != null)
             {
-                fixedEvaluationCsvLogger.WriteEpisode(
+                int minimumPhysicsSamples = decisionSampleCountThisEpisode > 0
+                    ? physicsSamplesMinimumThisEpisode
+                    : -1;
+                int maximumPhysicsSamples = decisionSampleCountThisEpisode > 0
+                    ? physicsSamplesMaximumThisEpisode
+                    : -1;
+
+                bool writeSucceeded = fixedEvaluationCsvLogger.WriteEpisode(
                     episodeNumber,
                     currentEvaluationTargetWorldPosition,
                     currentEvaluationInitialDistance,
                     episodeSteps,
-                    curriculumSuccess,
+                    terminalProximityAtEpisodeEnd,
                     GetCumulativeReward(),
                     stableHoldMetrics,
                     smoothnessMetrics,
@@ -973,37 +1476,52 @@ public class NicoAgentReach2 : Agent
                     Time.timeScale,
                     evaluationPositionTolerance,
                     evaluationVelocityTolerance,
+                    evaluationAccelerationTolerance,
+                    requireVelocityCondition,
+                    requireAccelerationCondition,
                     evaluationHoldSteps,
                     reachDistance,
                     postReachSteps,
                     maxEpisodeSteps,
                     effectiveActionChangeMagnitude,
                     effectiveMaxAccumulatedChange,
+                    averagePhysicsSamples,
+                    minimumPhysicsSamples,
+                    maximumPhysicsSamples,
                     jointMovementMetrics,
                     swivelMetrics,
                     swivelSamples);
+
+                if (!writeSucceeded || !fixedEvaluationCsvLogger.IsHealthy)
+                {
+                    AbortAgentRun("Episode " + episodeNumber + " could not be fully written. " +
+                                  fixedEvaluationCsvLogger.FailureMessage);
+                    return;
+                }
             }
 
             fixedEvaluationEpisodesCompleted++;
             Debug.Log(
                 $"[NicoEvaluation] Completed episode {fixedEvaluationEpisodesCompleted}/" +
                 $"{Mathf.Max(1, fixedEvaluationEpisodeCount)}. " +
-                $"Stable-hold success={stableHoldMetrics.Success}, " +
-                $"Jerk valid={smoothnessMetrics.DimensionlessJerkValid}, " +
-                $"SPARC valid={smoothnessMetrics.SparcValid}.");
+                $"FirstReach={smoothnessMetrics.ReachedTarget}, TerminalProximity={terminalProximityAtEpisodeEnd}, " +
+                $"N-step stable success={stableHoldMetrics.Success}, " +
+                $"Gaussian speed similarity valid={smoothnessMetrics.GaussianSpeedProfileSimilarityValid}, " +
+                $"score={smoothnessMetrics.GaussianSpeedProfileSimilarity01:F4}.");
 
-            // Do not call EndEpisode on the final test. EndEpisode immediately
-            // invokes OnEpisodeBegin; disabling this Agent is the clean way to
-            // finish the finite benchmark without starting an extra episode.
             if (fixedEvaluationEpisodesCompleted >= Mathf.Max(1, fixedEvaluationEpisodeCount))
             {
-                fixedEvaluationRunComplete = true;
-                if (fixedEvaluationCsvLogger != null)
-                    fixedEvaluationCsvLogger.Complete(fixedEvaluationEpisodesCompleted);
+                if (fixedEvaluationCsvLogger != null &&
+                    !fixedEvaluationCsvLogger.Complete(fixedEvaluationEpisodesCompleted))
+                {
+                    AbortAgentRun("Evaluation summary could not be completed: " + fixedEvaluationCsvLogger.FailureMessage);
+                    return;
+                }
 
+                fixedEvaluationRunComplete = true;
                 Debug.Log(
-                    "[NicoEvaluation] Fixed evaluation completed. The Agent and its DecisionRequester are now disabled. " +
-                    "See the episode, joint-command-profile, swivel-profile, and summary CSV paths reported above.");
+                    "[NicoEvaluation] Fixed evaluation completed. Agent and DecisionRequester disabled. " +
+                    "Episode, summary, metadata, joint-command, swivel-profile, and failure-marker paths are reported above.");
                 DecisionRequester decisionRequester = GetComponent<DecisionRequester>();
                 if (decisionRequester != null)
                     decisionRequester.enabled = false;
@@ -1013,9 +1531,10 @@ public class NicoAgentReach2 : Agent
         }
         else
         {
-            // Preserve curriculum progression only during training mode.
+            // Curriculum progression now uses the new four-condition N-consecutive
+            // stable-hold definition, never first reach or endpoint proximity.
             curriculumManager.RecordEpisodeResult(
-                curriculumSuccess,
+                stableHoldMetrics.Success,
                 enableCurriculumProgression,
                 successWindowSize,
                 successRateToUnlockNextRegion);

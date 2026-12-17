@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using UnityEngine;
 
@@ -31,6 +32,7 @@ public sealed class JointController
         new Dictionary<ArticulationBody, float>();
     private readonly Dictionary<ArticulationBody, float> accumulatedNormalizedMovementByJoint =
         new Dictionary<ArticulationBody, float>();
+    private int physicsSamplesSinceLastDecision;
 
     public List<ArticulationBody> RightHandJoints => rightHandJoints;
     public List<ArticulationBody> NNControlledJoints => nnControlledJoints;
@@ -349,6 +351,49 @@ public sealed class JointController
         return true;
     }
 
+
+    /// <summary>
+    /// Describes every configured primary-to-continuation relationship and the
+    /// coupling multiplier used by control/reset. Returned strings are intended
+    /// for run metadata, not for control logic.
+    /// </summary>
+    public List<string> GetContinuationConfigurationDescriptions()
+    {
+        List<string> descriptions = new List<string>();
+        foreach (KeyValuePair<ArticulationBody, ArticulationBody[]> chain in continuationChains)
+        {
+            if (chain.Key == null || chain.Value == null)
+                continue;
+
+            foreach (ArticulationBody continuation in chain.Value)
+            {
+                if (continuation == null)
+                    continue;
+
+                float ratio = GetContinuationRatio(continuation);
+                descriptions.Add(
+                    chain.Key.name + "->" + continuation.name +
+                    "|ratio=" + ratio.ToString("R", CultureInfo.InvariantCulture) +
+                    "|path=" + GetTransformPath(continuation.transform));
+            }
+        }
+        descriptions.Sort(StringComparer.Ordinal);
+        return descriptions;
+    }
+
+    private static string GetTransformPath(Transform value)
+    {
+        if (value == null)
+            return string.Empty;
+        string path = value.name;
+        while (value.parent != null)
+        {
+            value = value.parent;
+            path = value.name + "/" + path;
+        }
+        return path;
+    }
+
     /// <summary>
     /// Return the accumulated target-step command represented by a tracked joint.
     /// Primary NN-controlled joints return their internal accumulator; continuation
@@ -384,6 +429,7 @@ public sealed class JointController
     {
         previousPhysicsJointCoordinates.Clear();
         accumulatedNormalizedMovementByJoint.Clear();
+        physicsSamplesSinceLastDecision = 0;
     }
 
     /// <summary>
@@ -393,6 +439,7 @@ public sealed class JointController
     /// </summary>
     public void SamplePhysicalJointMotionForReward()
     {
+        physicsSamplesSinceLastDecision++;
         foreach (ArticulationBody joint in nnAffectedJoints)
         {
             if (joint == null || joint.dofCount <= 0)
@@ -426,8 +473,10 @@ public sealed class JointController
     /// Consume mean absolute physical movement accumulated since the previous
     /// Agent decision, normalized by each joint's complete drive range.
     /// </summary>
-    public float ConsumeNormalizedPhysicalMovementSinceLastDecision()
+    public float ConsumeNormalizedPhysicalMovementSinceLastDecision(out int physicsSampleCount)
     {
+        physicsSampleCount = physicsSamplesSinceLastDecision;
+        physicsSamplesSinceLastDecision = 0;
         float normalizedMovementSum = 0f;
         int measuredJointCount = 0;
 

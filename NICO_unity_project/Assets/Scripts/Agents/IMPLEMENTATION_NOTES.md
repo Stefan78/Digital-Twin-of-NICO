@@ -122,8 +122,9 @@ Start and end angles are valid only when the first and final physics samples the
 
 - `SwivelConfigurationValid`
 - `SwivelStartAngleDeg`, `SwivelAngleAtReachDeg`, `SwivelEndAngleDeg`
-- `SwivelRangeDeg`: maximum minus minimum unwrapped angle over valid samples
-- `SwivelTotalAngularTravelDeg`: sum of absolute angular changes between adjacent valid physics samples
+- `SwivelMaxContiguousRangeDeg`: maximum angular range within any one contiguous valid segment; ranges are not combined across singularity gaps
+- `SwivelObservedAngularTravelDeg`: accumulated absolute angular change between immediately adjacent valid physics samples only
+- `SwivelRangeComplete` / `SwivelTravelComplete` and adjacent-valid-pair count, distinguishing complete observations from partial observed data
 - valid/invalid sample counts and valid-sample fraction
 
 The additional raw time-series file is `NicoEvalSwivelProfiles_<run>_seed<seed>_<timestamp>.csv`. It contains timestamps, normalized phase, validity and invalid reason, raw and unwrapped angle, shoulder-wrist distance, elbow projection magnitude, and reference projection magnitude.
@@ -139,7 +140,7 @@ Run the Python analysis as usual. It creates:
 - `swivel_invalid_sample_reasons.csv`: counts of samples rejected for each geometric singularity reason
 - `swivel_angle_mean_checkpoint_comparison.png` when one or more run profiles are available
 
-The Python plot aligns unwrapped-angle branches across episodes using the circular mean of their initial directions. It does not bridge invalid singularity gaps larger than 0.05 normalized phase units. Only episodes that reached the target and have valid phase timing contribute to the mean profile.
+The Python plot aligns unwrapped-angle branches across episodes using the circular mean of their initial directions. It resamples each continuity segment independently and never bridges invalid singularity gaps. Only episodes that reached the target and have valid phase timing contribute to the mean profile. Large within-segment gaps are also left uninterpolated.
 
 ## Interpretation
 
@@ -148,3 +149,64 @@ A nearly flat profile indicates a relatively constant elbow swivel posture. A gr
 Neither a larger nor a smaller swivel angle is universally better. The angle is posture-dependent, and the most suitable range depends on NICO's kinematic limits, collision clearance, and task requirements. Compare checkpoints or target sets under the same geometry and reset pose. The valid-sample fraction should be inspected before interpreting profiles: a low value means the arm is often near a SEW singularity, so portions of the curve are not measurable.
 
 The Unity scene/prefab and package manifest were not included in the source archive, so this code still requires Unity compilation and confirmation that the named ArticulationBody anchors are indeed the intended anatomical pivots.
+
+
+# Research-evaluation update (metadata schema 2.1)
+
+This section supersedes earlier notes where they describe legacy reach/hold success, onset-cropped smoothness profiles, or swivel-angle continuity across invalid samples.
+
+## Success definition
+
+The independent stable-hold success measure now requires all of the following at each of **N consecutive Unity physics samples (`FixedUpdate`)**:
+
+1. End-effector-to-target distance is at or below `Evaluation Position Tolerance` (metres / Unity world units).
+2. Relative end-effector/target speed is at or below `Evaluation Velocity Tolerance` when `Require Velocity Condition` is enabled.
+3. Relative end-effector/target acceleration magnitude is at or below `Evaluation Acceleration Tolerance` when `Require Acceleration Condition` is enabled.
+
+`Evaluation Hold Steps` is N physics samples, not Agent decisions. The two toggles independently disable the velocity and acceleration predicates while the measurements remain active where valid. The position predicate is always required. The position threshold is a separate Inspector setting from `Reach Distance`: first reach controls the reaching/post-reach phase transition; stable-hold success has its own N-sample threshold. Do not treat first reach, endpoint proximity, and N-sample stable hold as the same outcome.
+
+Relative velocity is taken from the closest parent `ArticulationBody`/`Rigidbody` point velocity where available; otherwise it is estimated from successive synchronized relative positions. Relative acceleration is a finite difference of relative velocity over elapsed Unity fixed time. The successful-sequence maxima report a value only when that quantity was valid for every sample in the successful N-sample sequence. Distance standard deviation is calculated over that same successful sequence only.
+
+The per-episode CSV now distinguishes `ReachedReachDistance`, `TerminalProximityAtEpisodeEnd`, and `StableHoldSuccess`. It also records `StableHoldCompletionPhysicsStep`, the N-sample requirement, thresholds, enabled toggles, successful-sequence maximum speed/acceleration, the final measured speed/acceleration validity/value, and the trailing consecutive-condition count at the actual episode end. Success remains latched once its first qualifying window occurs; the trailing episode-end count can subsequently grow or reset independently.
+
+## Reset synchronization and episode isolation
+
+At each `OnEpisodeBegin`, the decision requester is temporarily paused. The articulation joints and target are reset, target rigidbody velocity is cleared when present, and physics transforms are synchronized. A coroutine waits across a complete fixed-step/physics cycle and one subsequent frame before it seeds the new episode's metric histories and re-enables the requester. Actions received before this barrier are ignored. The baseline distance, smoothness trajectory, stable-hold finite-difference state, joint movement state, swivel samples, joint-command profile, physical-joint movement accumulators, and physics/decision timing counters are reset per episode.
+
+This is intended to keep the previous episode's final phase and reset teleport out of the next episode's reward baselines and evaluation histories. Unity execution order and articulation synchronization still need to be verified in the target scene.
+
+## Physics/decision timing
+
+`JointController` counts physics samples between Agent decisions. The episode CSV records average, minimum, and maximum samples per Agent decision; the Python comparison tool validates the within-run values and requires aligned timing values to match before it generates paired per-target deltas. `FixedDeltaTime` and `TimeScale` are also recorded per episode; additional physics solver/time settings are stored in the metadata sidecar.
+
+## Swivel-angle singularity gaps
+
+The SEW evaluator unwraps angular travel only between immediately adjacent valid physics samples. An invalid sample starts a new continuity segment; no inferred angle difference is added across that gap. Range is the maximum range within any one contiguous valid segment. `SwivelRangeComplete` and `SwivelTravelComplete` distinguish fully observed traces from partial measurements. The swivel profile CSV includes `ContinuitySegmentId`, and Python resamples each segment independently without bridging singularity gaps. The summary separates complete-trace values from partial observed segments/pairs.
+
+## Start-to-first-reach trajectory metrics
+
+Reaching smoothness sampling begins at the first physics-synchronized post-reset posture, which is the exported phase 0. It is not delayed until a movement-onset threshold or a settling interval. Jerk, path, peak-to-mean speed, SPARC, minimum-jerk speed-profile comparison, and Gaussian speed-profile similarity use the full episode-start-to-first-`Reach Distance` crossing segment; post-reach stabilization samples are not included.
+
+The normalized minimum-jerk speed reference is the normalized derivative of the quintic rest-to-rest minimum-jerk position trajectory:
+
+`v_ref(u) = 16 u^2 (1-u)^2`, for `u` in `[0,1]`.
+
+The initial observed speed-profile sample is set to zero because joint reset explicitly clears articulation velocities. The final observed speed at first reach is retained; first entering a distance threshold does not imply the robot has stopped. Consequently, the rest-to-rest minimum-jerk curve is a reference for comparison, not a claim that the observed reach endpoint is stationary.
+
+## Gaussian bell-curve similarity
+
+`GaussianSpeedProfileSimilarity01` is a bounded shape-fit score. The observed 101-point speed profile is normalized to its peak. A unit-peak Gaussian `g(u; mu, sigma) = exp(-0.5*((u-mu)/sigma)^2)` is fit by grid search over centre `mu` in `[0.25,0.75]` and `sigma` in `[0.06,0.35]`, both at 0.01 increments. The reported score is `clamp(1 - RMSE(observed, bestFit), 0, 1)`. A score of 1 is an exact match to the best-fitting sampled Gaussian; a larger value indicates closer normalized curve shape. The fitting bounds are deliberately finite so a near-flat, very broad Gaussian cannot trivially fit a nearly constant speed profile.
+
+This is a custom descriptive similarity score, **not** a probability, confidence, or established universal human-movement index. The fitting bounds/grid and the interpretation of the score should be justified/calibrated in the research methods before publication. The CSV and TensorBoard also record fit centre, sigma, and RMSE.
+
+## Fail-closed evaluation and output integrity
+
+Fixed evaluation rejects an action-vector length mismatch before applying any action. It also requires an assigned model, `InferenceOnly` behavior, and a verifiable deterministic-inference setting when deterministic mode is required. Fixed evaluation always creates episode/profile/summary CSVs and a JSON metadata sidecar even when the legacy `Write Fixed Evaluation CSV` Inspector toggle is false; that toggle is retained for serialized-scene compatibility but ignored with a warning.
+
+Any required CSV, profile, metadata, or summary write failure marks the run invalid, writes a `NicoEvalFailure_*.txt` marker where possible, logs an error, and disables the Agent/DecisionRequester. The analysis tool requires complete ordered episode IDs and finite target coordinates for target-set validation. Paired per-target deltas are produced only when the ordered target set, metadata schema 2.1 comparison configuration, and measured physics/decision timing all match. Descriptive summaries/plots can still be produced when pairing checks fail, but they must not be interpreted as a controlled paired checkpoint comparison.
+
+The metadata records Unity version, active scene/name/path, runtime platform, Agent/effector/target hierarchy paths, spawn-volume transform/box, target scale/box geometry and rigidbody configuration, initial-pose enable/path, joint settings/transforms/drive values, continuation-chain ratios, success/reach/reward/controller settings, decision requester settings, expected observation/action counts, and physics time/solver settings. The model identifier is its asset name/type, not a cryptographic file hash; Unity package versions, trainer YAML, exact ONNX hash, build revision, complete mesh/collider geometry and all external scene dependencies are not captured by this source-only metadata.
+
+## Validation still required
+
+The source archive does not include the Unity project, scene, prefabs, ML-Agents package manifest, trainer configuration, or ONNX model. This update has only been statically inspected and its Python analysis source can be syntax-checked/tested with synthetic files. It has **not** been compiled in Unity or run in a simulation. Verify the installed ML-Agents API exposes the reflected deterministic-inference properties, verify action dimensions/observation size, inspect the robot's actual articulation topology and SEW landmarks, confirm target reachability/collision clearance, and validate velocity/acceleration thresholds against recorded physical traces before starting large-scale experiments.

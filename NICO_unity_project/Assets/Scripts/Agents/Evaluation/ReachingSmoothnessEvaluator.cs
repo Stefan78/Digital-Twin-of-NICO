@@ -14,8 +14,6 @@ public sealed class ReachingSmoothnessEvaluator
     private const int NormalizedSpeedProfileSampleCount = 101;
 
     private readonly int derivativeWindowSamples;
-    private readonly float movementOnsetSpeedFraction;
-    private readonly int movementOnsetConfirmationSamples;
     private readonly float sparcMaxCutoffFrequencyHz;
     private readonly float sparcAmplitudeThreshold;
 
@@ -25,8 +23,6 @@ public sealed class ReachingSmoothnessEvaluator
     private float sampleInterval;
     private float lastSampleTime;
     private bool hasLastSampleTime;
-    private Vector3 prePhysicsInitialPosition;
-    private bool hasPrePhysicsInitialPosition;
 
     private ReachingSmoothnessMetrics cachedMetrics;
     private bool metricsCalculated;
@@ -35,14 +31,10 @@ public sealed class ReachingSmoothnessEvaluator
 
     public ReachingSmoothnessEvaluator(
         int derivativeWindowSamples,
-        float movementOnsetSpeedFraction,
-        int movementOnsetConfirmationSamples,
         float sparcMaxCutoffFrequencyHz,
         float sparcAmplitudeThreshold)
     {
         this.derivativeWindowSamples = Mathf.Max(7, derivativeWindowSamples);
-        this.movementOnsetSpeedFraction = movementOnsetSpeedFraction;
-        this.movementOnsetConfirmationSamples = Mathf.Max(1, movementOnsetConfirmationSamples);
         this.sparcMaxCutoffFrequencyHz = sparcMaxCutoffFrequencyHz;
         this.sparcAmplitudeThreshold = sparcAmplitudeThreshold;
     }
@@ -56,13 +48,10 @@ public sealed class ReachingSmoothnessEvaluator
         lastSampleTime = currentTime;
         hasLastSampleTime = true;
 
-        // OnEpisodeBegin resets ArticulationBody joint positions immediately, but
-        // the end-effector Transform may not reflect the reset until the next
-        // physics simulation. Do not use this potentially stale pre-physics pose
-        // as the first trajectory sample. The first SamplePhysicsStep at a later
-        // fixed time becomes the synchronized baseline instead.
-        prePhysicsInitialPosition = initialPosition;
-        hasPrePhysicsInitialPosition = true;
+        // Begin is called by the post-reset synchronization barrier after a
+        // complete physics cycle. That point is the episode's synchronized baseline
+        // and is included as u=0 in every reaching metric and exported profile.
+        trajectorySamples.Add(initialPosition);
 
         cachedMetrics = ReachingSmoothnessMetrics.Empty;
         metricsCalculated = false;
@@ -80,31 +69,6 @@ public sealed class ReachingSmoothnessEvaluator
         float minimumTimeAdvance = Mathf.Max(0.000001f, sampleInterval * 0.25f);
         if (hasLastSampleTime && currentTime - lastSampleTime < minimumTimeAdvance)
             return;
-
-        if (trajectorySamples.Count == 0)
-        {
-            float elapsedSinceBegin = Mathf.Max(currentTime - lastSampleTime, sampleInterval);
-            if (hasPrePhysicsInitialPosition)
-            {
-                float resetPoseDelta = Vector3.Distance(prePhysicsInitialPosition, position);
-                float impliedTransitionSpeed = resetPoseDelta / elapsedSinceBegin;
-                Debug.Log(
-                    $"[SmoothnessDiagnostic] First physics-synchronized baseline captured. " +
-                    $"prePhysicsToBaselineDelta={resetPoseDelta:F6} m, " +
-                    $"elapsed={elapsedSinceBegin:F6} s, " +
-                    $"impliedTransitionSpeed={impliedTransitionSpeed:F4} m/s. " +
-                    "This transition is excluded from the reaching trajectory.");
-                hasPrePhysicsInitialPosition = false;
-            }
-
-            // This is the first end-effector pose observed after the physics clock
-            // has advanced beyond OnEpisodeBegin. It avoids differentiating across
-            // a stale Transform pose from before the articulation reset was applied.
-            trajectorySamples.Add(position);
-            lastSampleTime = currentTime;
-            hasLastSampleTime = true;
-            return;
-        }
 
         trajectorySamples.Add(position);
         lastSampleTime = currentTime;
@@ -227,15 +191,8 @@ public sealed class ReachingSmoothnessEvaluator
         }
 
         float peakSpeedAllSamples = 0f;
-        int peakSpeedIndex = 0;
         for (int i = 0; i < speeds.Length; i++)
-        {
-            if (speeds[i] > peakSpeedAllSamples)
-            {
-                peakSpeedAllSamples = speeds[i];
-                peakSpeedIndex = i;
-            }
-        }
+            peakSpeedAllSamples = Mathf.Max(peakSpeedAllSamples, speeds[i]);
 
         if (peakSpeedAllSamples <= 0.000001f)
         {
@@ -247,83 +204,20 @@ public sealed class ReachingSmoothnessEvaluator
                 1f / dt, 0, 0f, 0f);
         }
 
-        // Detect movement onset at a fraction of peak speed, requiring consecutive
-        // samples. Retain one filter half-window before onset to keep the initial ramp.
-        float onsetThreshold = peakSpeedAllSamples * Mathf.Clamp(movementOnsetSpeedFraction, 0.001f, 0.5f);
-        int confirmationSamples = Mathf.Max(1, movementOnsetConfirmationSamples);
-        int detectedOnset = -1;
-
-        for (int i = 0; i <= rawSampleCount - confirmationSamples; i++)
-        {
-            bool confirmed = true;
-            for (int j = 0; j < confirmationSamples; j++)
-            {
-                if (speeds[i + j] < onsetThreshold)
-                {
-                    confirmed = false;
-                    break;
-                }
-            }
-
-            if (confirmed)
-            {
-                detectedOnset = i;
-                break;
-            }
-        }
-
-        if (detectedOnset < 0)
-        {
-            int longestRun = 0;
-            int currentRun = 0;
-            int longestRunStart = -1;
-            int currentRunStart = -1;
-
-            for (int i = 0; i < speeds.Length; i++)
-            {
-                if (speeds[i] >= onsetThreshold)
-                {
-                    if (currentRun == 0)
-                        currentRunStart = i;
-                    currentRun++;
-                    if (currentRun > longestRun)
-                    {
-                        longestRun = currentRun;
-                        longestRunStart = currentRunStart;
-                    }
-                }
-                else
-                {
-                    currentRun = 0;
-                    currentRunStart = -1;
-                }
-            }
-
-            Debug.LogWarning(
-                $"[SmoothnessDiagnostic] REJECTED: MovementOnsetNotDetected. " +
-                $"rawSamples={rawSampleCount}, peakSpeed={peakSpeedAllSamples:F5} m/s " +
-                $"(index {peakSpeedIndex}), onsetThreshold={onsetThreshold:F5} m/s " +
-                $"({Mathf.Clamp(movementOnsetSpeedFraction, 0.001f, 0.5f):P1} of peak), " +
-                $"requiredConsecutiveSamples={confirmationSamples}, " +
-                $"longestRunAboveThreshold={longestRun} (starts at index {longestRunStart}).");
-
-            return new ReachingSmoothnessMetrics(
-                true, false, 0f, 0f, rawSampleCount,
-                1f / dt, 0, 0f, 0f);
-        }
-
-        int filterHalfWindow = (windowSize - 1) / 2;
-        int startIndex = Mathf.Max(0, detectedOnset - filterHalfWindow);
+        // All reaching metrics use the complete interval from the first
+        // synchronized post-reset sample to the FIRST distance-threshold crossing.
+        // There is deliberately no movement-onset crop or settling wait: such a
+        // crop changes the temporal origin and biases jerk/speed-profile comparisons.
+        int startIndex = 0;
         int endIndex = rawSampleCount - 1;
-        int segmentSampleCount = endIndex - startIndex + 1;
+        int segmentSampleCount = rawSampleCount;
 
-        // A short segment cannot support a credible third-derivative estimate.
+        // The polynomial derivative estimate needs a complete local window.
         if (segmentSampleCount < windowSize || segmentSampleCount < 9)
         {
             Debug.LogWarning(
-                $"[SmoothnessDiagnostic] REJECTED: AnalysisSegmentTooShort. " +
-                $"rawSamples={rawSampleCount}, onsetIndex={detectedOnset}, " +
-                $"startIndex={startIndex}, analysisSamples={segmentSampleCount}, " +
+                $"[SmoothnessDiagnostic] REJECTED: FullStartToReachSegmentTooShort. " +
+                $"rawSamples={rawSampleCount}, effectiveWindow={windowSize}, " +
                 $"requiredAtLeast={Mathf.Max(windowSize, 9)}.");
             return new ReachingSmoothnessMetrics(
                 true, false, 0f, 0f, rawSampleCount,
@@ -350,9 +244,9 @@ public sealed class ReachingSmoothnessEvaluator
         float[] segmentSpeeds = new float[segmentSampleCount];
         Array.Copy(speeds, startIndex, segmentSpeeds, 0, segmentSampleCount);
 
-        // 1. Path length ratio: smoothed polyline length divided by endpoint chord.
-        // Using the same smoothed positions as the derivative estimator avoids
-        // allowing tiny physics-position jitter to dominate the path-length estimate.
+        // 1. Path length ratio over the complete episode-start-to-first-reach interval.
+        // The synchronized reset pose is index 0; the first distance-threshold
+        // crossing is the final sample. No post-reach settling samples are included.
         double actualPathLength = 0.0;
         for (int i = startIndex + 1; i <= endIndex; i++)
             actualPathLength += Vector3.Distance(smoothedPositions[i - 1], smoothedPositions[i]);
@@ -366,8 +260,7 @@ public sealed class ReachingSmoothnessEvaluator
             pathLengthRatioValid = IsFinite(pathLengthRatio);
         }
 
-        // 2. Peak-to-mean speed ratio, computed from the same segmented Cartesian
-        // speed profile. It is dimensionless and should be >= 1 (up to rounding).
+        // 2. Peak-to-mean speed ratio over the complete start-to-first-reach profile.
         double speedSum = 0.0;
         float peakSegmentSpeed = 0f;
         for (int i = 0; i < segmentSpeeds.Length; i++)
@@ -387,15 +280,11 @@ public sealed class ReachingSmoothnessEvaluator
             peakToMeanSpeedRatioValid = IsFinite(peakToMeanSpeedRatio);
         }
 
-        // 3. Speed-profile shape: the exported 101-point curve is explicitly
-        // aligned to the complete reaching interval: first physics-synchronized
-        // episode-start sample (u=0) through the first reachDistance event (u=1).
-        // It must not use the movement-onset-cropped segment above, otherwise the
-        // first part of the episode is shifted out of the plot. Stabilization is
-        // excluded because StopSampling is called immediately at first reach.
-        // The robot reset sets joint velocities to zero, so anchor the initial
-        // synchronized sample at zero speed; the final sample retains its actual
-        // estimated speed at first target entry (it is not forced to zero).
+        // 3. Speed-profile shape is aligned from the first synchronized post-reset
+        // sample (u=0) through first reachDistance crossing (u=1). Post-reach
+        // stabilization is excluded. The initial speed is anchored at zero because
+        // the controller reset explicitly zeroes joint velocity; final speed is
+        // retained as measured (the distance event does not imply a stop).
         float[] episodeStartToReachSpeeds = (float[])speeds.Clone();
         if (episodeStartToReachSpeeds.Length > 0)
             episodeStartToReachSpeeds[0] = 0f;
@@ -407,9 +296,15 @@ public sealed class ReachingSmoothnessEvaluator
             out float minimumJerkProfileCorrelation,
             out bool minimumJerkProfileCorrelationValid);
 
-        // 4. Cartesian dimensionless squared jerk. Amplitude normalization is
-        // undefined for a near-zero endpoint displacement, so only this metric
-        // (and the path ratio) are invalidated by that condition.
+        bool gaussianSpeedProfileSimilarityValid = TryCalculateGaussianSimilarity(
+            normalizedSpeedProfile,
+            out float gaussianSpeedProfileSimilarity,
+            out float gaussianFitCenterNormalizedTime,
+            out float gaussianFitSigmaNormalizedTime,
+            out float gaussianSpeedProfileRmse);
+
+        // 4. Cartesian dimensionless squared jerk is integrated over the SAME
+        // complete start-to-first-reach interval as the speed-profile comparison.
         bool jerkValid = false;
         float dimensionlessSquaredJerk = 0f;
         if (amplitude > 0.00001f)
@@ -437,7 +332,7 @@ public sealed class ReachingSmoothnessEvaluator
                 $"({amplitude:F8} m), while speed-profile metrics may still be valid.");
         }
 
-        // 5. SPARC is calculated independently on the same reaching speed profile.
+        // 5. SPARC is calculated independently on the same full reaching speed profile.
         bool sparcValid = TryCalculateSparc(segmentSpeeds, sampleRateHz, out float sparcResult);
         float sparc = sparcValid ? sparcResult : 0f;
 
@@ -480,7 +375,80 @@ public sealed class ReachingSmoothnessEvaluator
             minimumJerkProfileRmse,
             minimumJerkProfileCorrelation,
             minimumJerkProfileCorrelationValid,
-            normalizedSpeedProfile);
+            normalizedSpeedProfile,
+            gaussianSpeedProfileSimilarityValid,
+            gaussianSpeedProfileSimilarity,
+            gaussianFitCenterNormalizedTime,
+            gaussianFitSigmaNormalizedTime,
+            gaussianSpeedProfileRmse);
+    }
+
+    /// <summary>
+    /// Fits a unit-peak Gaussian bell curve to the normalized 0..1 speed profile.
+    /// The fit searches centre (0.25..0.75, 0.01 increments) and sigma
+    /// (0.06..0.35, 0.01 increments), preventing an almost-flat Gaussian from
+    /// being selected as a substitute for a bell-shaped speed profile. Similarity
+    /// is 1-RMSE, bounded to [0,1], with 1 representing an exact Gaussian profile.
+    /// This is a shape-fit score, not a probability or a statistical confidence.
+    /// </summary>
+    private static bool TryCalculateGaussianSimilarity(
+        float[] normalizedProfile,
+        out float similarity,
+        out float bestCenter,
+        out float bestSigma,
+        out float bestRmse)
+    {
+        similarity = 0f;
+        bestCenter = 0f;
+        bestSigma = 0f;
+        bestRmse = 0f;
+
+        if (normalizedProfile == null || normalizedProfile.Length < 9)
+            return false;
+
+        float profilePeak = 0f;
+        for (int i = 0; i < normalizedProfile.Length; i++)
+        {
+            if (!IsFinite(normalizedProfile[i]))
+                return false;
+            profilePeak = Mathf.Max(profilePeak, normalizedProfile[i]);
+        }
+        if (profilePeak <= 0.000001f)
+            return false;
+
+        double bestSquaredError = double.PositiveInfinity;
+        int count = normalizedProfile.Length;
+        for (int centerIndex = 0; centerIndex <= 50; centerIndex++)
+        {
+            float center = 0.25f + centerIndex * 0.01f;
+            for (int sigmaIndex = 0; sigmaIndex <= 29; sigmaIndex++)
+            {
+                float sigma = 0.06f + sigmaIndex * 0.01f;
+                double squaredError = 0.0;
+                for (int i = 0; i < count; i++)
+                {
+                    float t = i / (float)(count - 1);
+                    float z = (t - center) / sigma;
+                    float gaussian = Mathf.Exp(-0.5f * z * z);
+                    float difference = Mathf.Clamp01(normalizedProfile[i] / profilePeak) - gaussian;
+                    squaredError += difference * difference;
+                }
+
+                if (squaredError < bestSquaredError)
+                {
+                    bestSquaredError = squaredError;
+                    bestCenter = center;
+                    bestSigma = sigma;
+                }
+            }
+        }
+
+        bestRmse = (float)Math.Sqrt(bestSquaredError / count);
+        if (!IsFinite(bestRmse))
+            return false;
+
+        similarity = Mathf.Clamp01(1f - bestRmse);
+        return IsFinite(similarity);
     }
 
     private static bool TryCalculateMinimumJerkSpeedProfileError(
@@ -897,7 +865,12 @@ public struct ReachingSmoothnessMetrics
     public float MinimumJerkSpeedProfileRmse { get; }
     public float MinimumJerkSpeedProfileCorrelation { get; }
     public bool MinimumJerkSpeedProfileCorrelationValid { get; }
-    /// <summary>101 samples from episode start (0) to first reach event (1), normalized by peak speed.</summary>
+    public bool GaussianSpeedProfileSimilarityValid { get; }
+    public float GaussianSpeedProfileSimilarity01 { get; }
+    public float GaussianFitCenterNormalizedTime { get; }
+    public float GaussianFitSigmaNormalizedTime { get; }
+    public float GaussianSpeedProfileRMSE { get; }
+    /// <summary>101 samples from synchronized episode start (0) to first reach event (1), normalized by peak speed.</summary>
     public float[] NormalizedSpeedProfile { get; }
 
     public static ReachingSmoothnessMetrics Empty => new ReachingSmoothnessMetrics(
@@ -926,7 +899,12 @@ public struct ReachingSmoothnessMetrics
         float minimumJerkSpeedProfileRmse = 0f,
         float minimumJerkSpeedProfileCorrelation = 0f,
         bool minimumJerkSpeedProfileCorrelationValid = false,
-        float[] normalizedSpeedProfile = null)
+        float[] normalizedSpeedProfile = null,
+        bool gaussianSpeedProfileSimilarityValid = false,
+        float gaussianSpeedProfileSimilarity01 = 0f,
+        float gaussianFitCenterNormalizedTime = 0f,
+        float gaussianFitSigmaNormalizedTime = 0f,
+        float gaussianSpeedProfileRmse = 0f)
     {
         ReachedTarget = reachedTarget;
         DimensionlessJerkValid = dimensionlessJerkValid;
@@ -953,6 +931,11 @@ public struct ReachingSmoothnessMetrics
         MinimumJerkSpeedProfileRmse = minimumJerkSpeedProfileRmse;
         MinimumJerkSpeedProfileCorrelation = minimumJerkSpeedProfileCorrelation;
         MinimumJerkSpeedProfileCorrelationValid = minimumJerkSpeedProfileCorrelationValid;
+        GaussianSpeedProfileSimilarityValid = gaussianSpeedProfileSimilarityValid;
+        GaussianSpeedProfileSimilarity01 = gaussianSpeedProfileSimilarity01;
+        GaussianFitCenterNormalizedTime = gaussianFitCenterNormalizedTime;
+        GaussianFitSigmaNormalizedTime = gaussianFitSigmaNormalizedTime;
+        GaussianSpeedProfileRMSE = gaussianSpeedProfileRmse;
         NormalizedSpeedProfile = normalizedSpeedProfile ?? new float[0];
     }
 }
